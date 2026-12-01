@@ -11,6 +11,9 @@ import type {
   TableSummary,
 } from "./types";
 
+const REALTIME_FALLBACK_INTERVAL = 2500;
+const REALTIME_REPAIR_INTERVAL = 60_000;
+
 export class TableError extends Error {
   constructor(
     message: string,
@@ -57,8 +60,14 @@ export function createSupabaseTableRepository(
     return data as T;
   }
   function subscribe(id: string, signal: string, onChange: () => void, onStatus?: (connected: boolean) => void) {
+    let active = true;
+    const refresh = () => {
+      if (active) onChange();
+    };
     const channel = client
-      .channel(`${signal}:${id}:${crypto.randomUUID()}`)
+      .channel(`${signal}:${id}:${crypto.randomUUID()}`, {
+        config: { postgres_changes_options: { wait: true } },
+      })
       .on(
         "postgres_changes",
         {
@@ -67,19 +76,28 @@ export function createSupabaseTableRepository(
           table: signal,
           ...(id ? { filter: `id=eq.${id}` } : {}),
         },
-        onChange,
-      )
-      .subscribe((status) => {
-        onStatus?.(status === "SUBSCRIBED");
-        if (status === "SUBSCRIBED") onChange();
-      });
-    // Repair missed notifications and recheck revoked membership.
-    const timer = setInterval(onChange, 2500);
-    if (typeof window !== "undefined") window.addEventListener("online", onChange);
+        refresh,
+      );
+    let connected = false;
+    let timer = setInterval(refresh, REALTIME_FALLBACK_INTERVAL);
+    channel.subscribe((status) => {
+      if (!active) return;
+      const ready = status === "SUBSCRIBED";
+      if (ready !== connected) {
+        connected = ready;
+        clearInterval(timer);
+        // RLS can hide the signal from a removed member. Recheck access and missed events.
+        timer = setInterval(refresh, ready ? REALTIME_REPAIR_INTERVAL : REALTIME_FALLBACK_INTERVAL);
+      }
+      onStatus?.(ready);
+      if (ready) refresh();
+    });
+    if (typeof window !== "undefined") window.addEventListener("online", refresh);
     return () => {
+      active = false;
       clearInterval(timer);
       void client.removeChannel(channel);
-      if (typeof window !== "undefined") window.removeEventListener("online", onChange);
+      if (typeof window !== "undefined") window.removeEventListener("online", refresh);
     };
   }
   const images = client.storage.from("table-images");

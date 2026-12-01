@@ -1,9 +1,14 @@
-import { describe, expect, it, vi } from "vitest";
-import { createClient } from "@supabase/supabase-js";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { createClient, REALTIME_SUBSCRIBE_STATES } from "@supabase/supabase-js";
 import {
   createHttpTableRepository,
   createSupabaseTableRepository,
 } from "../src/lib/tables/repository";
+
+afterEach(() => {
+  vi.useRealTimers();
+  vi.unstubAllGlobals();
+});
 
 describe("table transport", () => {
   it("sends the same revisioned operation unchanged through HTTP", async () => {
@@ -94,5 +99,61 @@ describe("table transport", () => {
     );
     unsubscribe();
     expect(remove).toHaveBeenCalledWith(channel);
+  });
+
+  it("falls back to fast polling only while Realtime is unavailable", () => {
+    vi.useFakeTimers();
+    const browser = new EventTarget();
+    const client = createClient("https://tables.example.test", "test-key", {
+      auth: {
+        persistSession: false,
+        autoRefreshToken: false,
+        detectSessionInUrl: false,
+      },
+    });
+    const channel = client.channel("test");
+    const subscribe = vi.spyOn(channel, "subscribe").mockReturnValue(channel);
+    const openChannel = vi.spyOn(client, "channel").mockReturnValue(channel);
+    vi.spyOn(client, "removeChannel").mockResolvedValue("ok");
+    vi.stubGlobal("window", browser);
+    const onChange = vi.fn();
+    const onStatus = vi.fn();
+    const unsubscribe = createSupabaseTableRepository(client).subscribe("room", onChange, onStatus);
+    const status = subscribe.mock.calls[0][0]!;
+    const { SUBSCRIBED, CHANNEL_ERROR, TIMED_OUT, CLOSED } = REALTIME_SUBSCRIBE_STATES;
+
+    expect(openChannel).toHaveBeenCalledWith(expect.any(String), {
+      config: { postgres_changes_options: { wait: true } },
+    });
+    vi.advanceTimersByTime(2500);
+    expect(onChange).toHaveBeenCalledTimes(1);
+
+    status(SUBSCRIBED);
+    expect(onStatus).toHaveBeenLastCalledWith(true);
+    expect(onChange).toHaveBeenCalledTimes(2);
+    vi.advanceTimersByTime(59_999);
+    expect(onChange).toHaveBeenCalledTimes(2);
+    vi.advanceTimersByTime(1);
+    expect(onChange).toHaveBeenCalledTimes(3);
+
+    status(CHANNEL_ERROR);
+    status(TIMED_OUT);
+    expect(onStatus).toHaveBeenLastCalledWith(false);
+    vi.advanceTimersByTime(5000);
+    expect(onChange).toHaveBeenCalledTimes(5);
+
+    status(SUBSCRIBED);
+    expect(onStatus).toHaveBeenLastCalledWith(true);
+    vi.advanceTimersByTime(5000);
+    expect(onChange).toHaveBeenCalledTimes(6);
+    browser.dispatchEvent(new Event("online"));
+    expect(onChange).toHaveBeenCalledTimes(7);
+
+    unsubscribe();
+    status(CLOSED);
+    vi.advanceTimersByTime(60_000);
+    browser.dispatchEvent(new Event("online"));
+    expect(onChange).toHaveBeenCalledTimes(7);
+    expect(onStatus.mock.calls).toEqual([[true], [false], [false], [true]]);
   });
 });
