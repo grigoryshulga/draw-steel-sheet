@@ -9,6 +9,7 @@ import {
   createSearchSequencer,
   normalizeSearchText,
 } from "../src/rules/search";
+import { createAsyncRuleSearcher } from "../src/rules/search-worker";
 import type { RuleIndexEntry, RuleSearchIndex } from "../src/rules/schema";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -147,6 +148,28 @@ describe("rule search", () => {
       "e2",
       "e3",
     ]);
+  });
+
+  it("matches arbitrary substrings, 2-char, 1-char, and punctuation queries via inverted index", () => {
+    const s = searcher();
+    // Infix & suffix substrings
+    expect(s.search("репость").map((m) => m.entry.id)).toEqual(["e1", "e2", "e3"]);
+    expect(s.search("виреп").map((m) => m.entry.id)).toEqual(["e1", "e2", "e3"]);
+    // 2-char bigram query
+    expect(s.search("бо").map((m) => m.entry.id)).toEqual(["e4"]);
+    // 1-char query
+    expect(s.search("ё").length).toBeGreaterThan(0);
+    // Punctuation / markdown marker fallback
+    expect(s.search("**урон**").map((m) => m.entry.id)).toEqual(["e3"]);
+    // Non-matching query
+    expect(s.search("несуществующееслово")).toEqual([]);
+  });
+
+  it("supports async worker searcher with synchronous fallback in Node", async () => {
+    const asyncSearcher = createAsyncRuleSearcher(index, documents);
+    const matches = await asyncSearcher.search("ТЯЖЁЛЫЙ удар");
+    expect(matches.map((match) => match.entry.id)).toEqual(["e3", "e4"]);
+    asyncSearcher.dispose();
   });
 });
 

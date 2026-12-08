@@ -197,8 +197,10 @@ describe("durable private hero persistence", () => {
     expect(create().getState().pendingCount).toBe(2);
     await expect(create().syncPending()).rejects.toBeInstanceOf(CharacterConflictError);
     const records = create().getState().recoveries;
-    expect([...new Set(records.map(r => r.document.name))].sort()).toEqual(["Левая вкладка","Правая вкладка"]);
-    expect(records.filter(r => r.conflict)).toHaveLength(1);
+    const conflicts = records.filter(r => r.conflict);
+    expect(conflicts).toHaveLength(1);
+    expect([cloud.server.name, conflicts[0].document.name].sort()).toEqual(["Левая вкладка", "Правая вкладка"]);
+    expect(conflicts[0].conflict?.server?.name).toBe(cloud.server.name);
   });
 
   it("a restored editor can continue offline without replaying an obsolete ancestor", async () => {
@@ -213,8 +215,8 @@ describe("durable private hero persistence", () => {
     expect(cloud.server.name).toBe("После открытия");
     expect(cloud.remote.saveCharacter).toHaveBeenCalledTimes(1);
     expect(create().getState().pendingCount).toBe(0);
-    // Both source documents still exist as recovery handles.
-    expect(create().getState().recoveries).toHaveLength(2);
+    // Non-conflict resolved recoveries and their superseded ancestors are pruned.
+    expect(create().getState().recoveries).toHaveLength(0);
   });
 
   it("a second tab acknowledging a recovered write cannot replace the first tab's newer local edit", async () => {
@@ -232,7 +234,9 @@ describe("durable private hero persistence", () => {
     const reopened = create();
     expect((await reopened.loadCharacter(doc.id)).name).toBe("Новая правка первой вкладки");
     expect(reopened.getState().pendingCount).toBe(1);
-    expect(reopened.getState().recoveries.some(r => r.document.name === "Отправляется")).toBe(true);
+    // The acknowledged branch from the second tab was pruned; only the first tab's newer pending edit remains.
+    expect(reopened.getState().recoveries).toHaveLength(1);
+    expect(reopened.getState().recoveries[0].document.name).toBe("Новая правка первой вкладки");
   });
 
   it("warns when local storage is unavailable without pretending memory is durable", async () => {

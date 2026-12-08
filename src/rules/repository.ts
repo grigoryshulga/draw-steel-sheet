@@ -14,6 +14,7 @@ export {
   RuleDataError,
   type LoadedRuleArticle,
   type RuleDataErrorCode,
+  type RuleMaliceLoader,
   type RulePackLoader,
   type RuleRepository,
   type RuleSearchLoader,
@@ -21,9 +22,10 @@ export {
 
 /**
  * Манифест содержит только навигацию: метаданные, заголовки и карту
- * «сущность → пакет». Полная проза правил вынесена в `search.json` и грузится
- * динамическим импортом при первом поиске. Статьи читаются отдельными JSON
- * по URL сборки; пакеты глав остаются ленивым источником отдельных сущностей.
+ * «сущность → статья/пакет». Полная проза правил вынесена в `search.json` и
+ * грузится динамическим импортом при первом поиске. Статьи и общие правила
+ * Раздора читаются отдельными JSON по URL сборки; компактные пакеты остаются
+ * ленивым источником не привязанных к статьям сущностей (агрегаты классов).
  */
 const manifest = {
   ...navigationJson,
@@ -44,6 +46,22 @@ const repository: RuleRepository = createRuleRepository({
     if (!response.ok) throw new Error(`HTTP ${response.status}`);
     return await response.json() as RulePack;
   },
+  loadMalicePack: async (groupSlug) => {
+    const { maliceUrls } = await import("./malice-assets");
+    const url = maliceUrls[`../generated/rules/malice/${groupSlug}.json`];
+    if (!url) return null;
+    const response = await fetch(url);
+    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    return await response.json() as RulePack;
+  },
+  loadEntityIndex: () =>
+    import("../generated/rules/entity-index.json").then(
+      (module) =>
+        module.default as Record<
+          string,
+          { packId: string; kind: RuleManifest["entities"][string]["kind"]; articleId?: string }
+        >,
+    ),
   loadPack: async (packId) => {
     const { packLoaders } = await import("./pack-assets");
     const loader = packLoaders[`../generated/rules/packs/${packId}.json`];
@@ -63,6 +81,10 @@ const repository: RuleRepository = createRuleRepository({
     import("../generated/rules/search.json").then(
       (module) => module.default as RuleSearchIndex,
     ),
+  loadEnglishSearchIndex: () =>
+    import("../generated/rules/search-en.json").then(
+      (module) => module.default as RuleSearchIndex,
+    ),
 });
 
 export const ruleIndex = repository.ruleIndex;
@@ -76,9 +98,7 @@ export const loadRuleArticle = (id: string): Promise<LoadedRuleArticle> =>
   repository.loadRuleArticle(id);
 export const loadRuleEntity = repository.loadRuleEntity;
 export const loadRuleSearchIndex = (locale: "ru" | "en" = "ru"): Promise<RuleSearchIndex> =>
-  locale === "en"
-    ? import("../generated/rules/search-en.json").then(module => module.default as RuleSearchIndex)
-    : repository.loadRuleSearchIndex();
+  repository.loadRuleSearchIndex(locale);
 
 export async function loadEnglishArticleTitles(): Promise<Record<string, string>> {
   return (await import("../generated/rules/english-titles.json")).default;

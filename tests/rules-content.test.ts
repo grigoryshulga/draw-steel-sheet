@@ -121,11 +121,18 @@ describe("canonical rules content", () => {
       legacyCodex.map((article) => article.id).sort(),
     );
 
+    const articlePacks = new Map(
+      walkJson(path.join(GENERATED, "articles")).map((file) => [
+        path.basename(file, ".json"),
+        readJson(file),
+      ]),
+    );
+
     for (const entry of manifest.articles) {
-      expect(packs.has(entry.packId), entry.id).toBe(true);
+      expect(articlePacks.has(entry.id), entry.id).toBe(true);
       expect(typeof entry.hasText, entry.id).toBe("boolean");
       expect("searchText" in entry, entry.id).toBe(false);
-      const pack = packs.get(entry.packId);
+      const pack = articlePacks.get(entry.id);
       expect(pack.schemaVersion).toBe(1);
       expect(pack.articles.some((article: any) => article.id === entry.id)).toBe(
         true,
@@ -134,13 +141,23 @@ describe("canonical rules content", () => {
     for (const [id, target] of Object.entries(manifest.entities) as any[]) {
       expect(entityById.has(id), id).toBe(true);
       expect(target.kind).toBe(entityById.get(id).kind);
-      expect(packs.has(target.packId), id).toBe(true);
-      expect(
-        packs
-          .get(target.packId)
-          .entities.some((entity: any) => entity.id === id),
-        id,
-      ).toBe(true);
+      if (target.articleId) {
+        expect(articlePacks.has(target.articleId), id).toBe(true);
+        expect(
+          articlePacks
+            .get(target.articleId)
+            .entities.some((entity: any) => entity.id === id),
+          id,
+        ).toBe(true);
+      } else {
+        expect(packs.has(target.packId), id).toBe(true);
+        expect(
+          packs
+            .get(target.packId)
+            .entities.some((entity: any) => entity.id === id),
+          id,
+        ).toBe(true);
+      }
     }
   });
 
@@ -619,11 +636,11 @@ describe("content commands", () => {
       expect(
         editedManifest.articles.find((entry: any) => entry.id === "0802").title,
       ).toBe("Проверка правки");
-      const editedPack = readJson(
-        path.join(generated, "packs/chapter-08-neistovyy.json"),
+      const editedArticlePack = readJson(
+        path.join(generated, "articles/0801.json"),
       );
       expect(
-        editedPack.entities.find((item: any) => item.id === entity.id).markdown,
+        editedArticlePack.entities.find((item: any) => item.id === entity.id).markdown,
       ).toContain("Правка автора.");
       const editedSearch = readJson(path.join(generated, "search.json"));
       expect(

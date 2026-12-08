@@ -16,6 +16,8 @@ const MIME = {
   ".ico": "image/x-icon",
 };
 
+const MAX_IMMUTABLE_CACHE_ENTRIES = 512;
+
 // Prefer the client's highest-quality supported representation (Brotli on ties).
 function encodings(header = "") {
   const weights = new Map(header.toLowerCase().split(",").map((part) => {
@@ -29,7 +31,63 @@ function encodings(header = "") {
     .sort((a, b) => b.quality - a.quality);
 }
 
-async function sendFile(req, res, file, immutable = false) {
+function makeEtag(stat, encoding) {
+  return `W/"${stat.size.toString(16)}-${stat.mtimeMs.toString(16)}-${encoding ?? "identity"}"`;
+}
+
+async function statImmutableAsset(file) {
+  const stat = await fs.stat(file);
+  if (!stat.isFile()) throw new Error("Not a file");
+  const entry = {
+    identity: { path: file, size: stat.size, etag: makeEtag(stat) },
+    br: null,
+    gzip: null,
+  };
+  for (const [name, ext] of [["br", "br"], ["gzip", "gz"]]) {
+    const compressed = `${file}.${ext}`;
+    try {
+      const compressedStat = await fs.stat(compressed);
+      if (compressedStat.isFile() && compressedStat.mtimeMs >= stat.mtimeMs) {
+        entry[name] = {
+          path: compressed,
+          size: compressedStat.size,
+          etag: makeEtag(compressedStat, name),
+        };
+      }
+    } catch { /* Builds without precompression still work. */ }
+  }
+  return entry;
+}
+
+async function resolveRepresentation(req, file, immutable, immutableCache) {
+  if (immutable) {
+    let cached = immutableCache.get(file);
+    if (!cached) {
+      cached = await statImmutableAsset(file);
+      if (immutableCache.size >= MAX_IMMUTABLE_CACHE_ENTRIES) {
+        immutableCache.delete(immutableCache.keys().next().value);
+      }
+      immutableCache.set(file, cached);
+    }
+    for (const option of encodings(req.headers["accept-encoding"])) {
+      const variant = cached[option.name];
+      if (variant) {
+        return {
+          representation: variant.path,
+          size: variant.size,
+          etag: variant.etag,
+          encoding: option.name,
+        };
+      }
+    }
+    return {
+      representation: cached.identity.path,
+      size: cached.identity.size,
+      etag: cached.identity.etag,
+      encoding: undefined,
+    };
+  }
+
   let stat = await fs.stat(file);
   if (!stat.isFile()) throw new Error("Not a file");
   let representation = file;
@@ -45,11 +103,26 @@ async function sendFile(req, res, file, immutable = false) {
       break;
     } catch { /* Builds without precompression still work. */ }
   }
-  const etag = `W/"${stat.size.toString(16)}-${stat.mtimeMs.toString(16)}-${encoding ?? "identity"}"`;
+  return {
+    representation,
+    size: stat.size,
+    etag: makeEtag(stat, encoding),
+    encoding,
+  };
+}
+
+async function sendFile(req, res, file, immutable = false, immutableCache) {
+  const { representation, size, etag, encoding } = await resolveRepresentation(
+    req,
+    file,
+    immutable,
+    immutableCache,
+  );
   const headers = {
     "Content-Type": MIME[path.extname(file)] || "application/octet-stream",
     "Cache-Control": file.endsWith("index.html") ? "no-cache"
-      : immutable ? "public, max-age=31536000, immutable" : "public, max-age=3600",
+      : immutable ? "public, max-age=31536000, immutable"
+      : "public, max-age=3600, stale-while-revalidate=86400",
     "Vary": "Accept-Encoding",
     "ETag": etag,
     ...(encoding ? { "Content-Encoding": encoding } : {}),
@@ -60,7 +133,7 @@ async function sendFile(req, res, file, immutable = false) {
     res.end();
     return;
   }
-  res.writeHead(200, { ...headers, "Content-Length": stat.size });
+  res.writeHead(200, { ...headers, "Content-Length": size });
   if (req.method === "HEAD") res.end();
   else {
     // Stream images and large packs without allocating a full-file buffer per request.
@@ -71,6 +144,7 @@ async function sendFile(req, res, file, immutable = false) {
 
 export function createStaticHandler(directory) {
   const dist = path.resolve(directory);
+  const immutableCache = new Map();
   return async function serveStatic(req, res) {
     if (req.method !== "GET" && req.method !== "HEAD") {
       res.writeHead(405, { Allow: "GET, HEAD" });
@@ -98,7 +172,7 @@ export function createStaticHandler(directory) {
 
     try {
       const immutable = relative.startsWith(`assets${path.sep}`) && /-[\w-]{8,}\.[^.]+$/.test(relative);
-      await sendFile(req, res, candidate, immutable);
+      await sendFile(req, res, candidate, immutable, immutableCache);
     } catch {
       // Missing assets must not masquerade as successful HTML responses.
       if (path.extname(rel)) {
@@ -107,7 +181,7 @@ export function createStaticHandler(directory) {
         return;
       }
       try {
-        await sendFile(req, res, path.join(dist, "index.html"));
+        await sendFile(req, res, path.join(dist, "index.html"), false, immutableCache);
       } catch {
         res.writeHead(500, { "Content-Type": "text/plain; charset=utf-8" });
         res.end("Сборка не найдена. Запустите npm run build или npm run dev.");

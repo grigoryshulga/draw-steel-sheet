@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import { createClient } from "@supabase/supabase-js";
 import { createSupabaseRepository } from "../src/lib/persistence/supabase-repository";
-import { createCharacter } from "../src/lib/defaults";
+import { createCharacter, compactCharacterForStorage } from "../src/lib/defaults";
 import { CharacterConflictError } from "../src/lib/persistence/repository";
 
 function setup() {
@@ -46,7 +46,7 @@ describe("Supabase character repository", () => {
     expect(character.updatedAt).toBe("2020-01-01T00:00:00Z");
     const body = JSON.parse(fetch.mock.calls[0][1]!.body as string);
     expect(String(fetch.mock.calls[0][0])).toContain("/rest/v1/rpc/character_save");
-    expect(body.p_document).toEqual(character);
+    expect(body.p_document).toEqual(compactCharacterForStorage(character));
     expect(body.p_expected_updated_at).toBeNull();
     expect(body.p_document.avatar.url).toBe(character.avatar.url);
     expect(body).not.toHaveProperty("user_id");

@@ -10,7 +10,7 @@ import {
 beforeAll(() =>
   vi.stubGlobal("fetch", async (input: string) => {
     const pathname = new URL(input, "http://rules.test").pathname;
-    if (!/^\/src\/generated\/rules\/articles\/[\w.-]+\.json$/.test(pathname))
+    if (!/^\/src\/generated\/rules\/(?:articles|malice)\/[\w.-]+\.json$/.test(pathname))
       throw new Error("Unexpected article URL");
     return new Response(
       await readFile(path.join(process.cwd(), pathname), "utf8"),

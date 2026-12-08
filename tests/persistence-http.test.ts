@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createHttpRepository, StorageRequestError } from "../src/lib/persistence/http-repository";
-import { createCharacter } from "../src/lib/defaults";
+import { createCharacter, compactCharacterForStorage } from "../src/lib/defaults";
 import { CharacterConflictError } from "../src/lib/persistence/repository";
 
 afterEach(() => vi.useRealTimers());
@@ -13,7 +13,7 @@ describe("HTTP character repository", () => {
     const repository = createHttpRepository({ fetch });
     expect(await repository.saveCharacter(character)).toEqual(character);
     expect(fetch).toHaveBeenCalledWith("/api/characters/hero%20%2F%3F%23", expect.objectContaining({
-      method: "PUT", body: JSON.stringify(character),
+      method: "PUT", body: JSON.stringify(compactCharacterForStorage(character)),
     }));
     fetch.mockResolvedValueOnce(Response.json(character));
     expect(await repository.loadCharacter(character.id)).toEqual(character);

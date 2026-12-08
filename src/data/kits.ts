@@ -42,10 +42,16 @@ function normalizeKitName(name: string): string {
   return name.trim().toLowerCase().replace(/ё/g, "е").replace(/\s+/g, " ");
 }
 
+const KIT_BY_NAME = new Map<string, Kit>();
+for (const kit of [...KIT_COMPENDIUM, ...SELECTABLE_KITS]) {
+  const key = normalizeKitName(kit.name);
+  if (key && !KIT_BY_NAME.has(key)) KIT_BY_NAME.set(key, kit);
+}
+
 export function kitByName(name: string): Kit | undefined {
   const needle = normalizeKitName(name);
   if (!needle) return undefined;
-  return [...KIT_COMPENDIUM, ...SELECTABLE_KITS].find((kit) => normalizeKitName(kit.name) === needle);
+  return KIT_BY_NAME.get(needle);
 }
 
 /** У старых карточек всех четырёх комплектов общий источник «Буревестник». */

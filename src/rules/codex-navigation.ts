@@ -18,10 +18,22 @@ export const bookIndex: readonly CodexArticle[] = ruleIndex.filter(entry => !ent
 /** Части чтения «Читать» из манифеста. */
 export const readingParts: readonly RuleReadingPart[] = ruleReading.parts;
 
+const chapterNumberByName = new Map<string, number>();
+{
+  let number = 1;
+  for (const part of readingParts) {
+    for (const chapter of part.chapters) {
+      if (!chapterNumberByName.has(chapter)) {
+        chapterNumberByName.set(chapter, number);
+      }
+      number += 1;
+    }
+  }
+}
+
 /** Display order is editorial; stored chapter names and article URLs stay stable. */
 export function bookChapterNumber(chapter: string): number | undefined {
-  const index = readingParts.flatMap(part => part.chapters).indexOf(chapter);
-  return index >= 0 ? index + 1 : undefined;
+  return chapterNumberByName.get(chapter);
 }
 
 /** Секции Справочника из манифеста. */
@@ -75,16 +87,22 @@ export function codexArticleRedirect(entry: CodexArticle): string | undefined {
   if (landing) return classLandingHref(landing.slug, landing.level);
 }
 
+const entryById = new Map<string, CodexArticle>(
+  ruleIndex.map((entry) => [entry.id, entry] as const),
+);
+const articleIdByTitle = new Map<string, string>();
+for (const entry of codexIndex) {
+  const key = searchText(entry.title);
+  if (!articleIdByTitle.has(key)) articleIdByTitle.set(key, entry.id);
+}
+
 export function codexArticleHref(articleId: string): string {
-  const entry = ruleIndex.find(item => item.id === articleId);
+  const entry = entryById.get(articleId);
   return (entry && codexArticleRedirect(entry)) ?? `#/codex/${articleId}`;
 }
 
 /** Ссылка на статью по её точному названию; иначе — общий каталог Кодекса. */
 export function codexLink(title: string): string {
-  const key = searchText(title);
-  const article = codexIndex.find(
-    (entry) => searchText(entry.title) === key,
-  );
-  return article ? codexArticleHref(article.id) : "#/codex";
+  const articleId = articleIdByTitle.get(searchText(title));
+  return articleId ? codexArticleHref(articleId) : "#/codex";
 }

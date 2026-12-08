@@ -34,11 +34,13 @@ export interface LevelUpRule {
 
 export const LEVEL_UP_RULES: LevelUpRule[] = CANONICAL_LEVEL_UP_RULES;
 
+const LEVEL_UP_RULE_BY_KEY = new Map<string, LevelUpRule>(
+  LEVEL_UP_RULES.map((rule) => [`${rule.className}\0${rule.level}`, rule] as const),
+);
+
 export function levelUpRule(
   className: string,
   level: number,
 ): LevelUpRule | undefined {
-  return LEVEL_UP_RULES.find(
-    (rule) => rule.className === className && rule.level === level,
-  );
+  return LEVEL_UP_RULE_BY_KEY.get(`${className}\0${level}`);
 }

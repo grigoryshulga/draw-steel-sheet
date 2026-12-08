@@ -1,5 +1,6 @@
 import type { SupabaseClient } from "@supabase/supabase-js";
 import type { Character, CharacterAvatar } from "../../types";
+import { compactCharacterForStorage, normalizeCharacter } from "../defaults";
 import { CharacterConflictError, CharacterStorageError, type CharacterRepository } from "./repository";
 
 /** Bucket создаётся миграцией `supabase/migrations/202611040001_create_avatars_bucket.sql`. */
@@ -47,17 +48,18 @@ export function createSupabaseRepository(client: SupabaseClient): CharacterRepos
           !("id" in document) || document.id !== id) {
         throw new Error("Документ персонажа повреждён");
       }
-      const saved = { ...document, updatedAt: data.updated_at ?? (document as Character).updatedAt } as Character;
-      if (typeof saved.updatedAt !== "string" || !Number.isFinite(Date.parse(saved.updatedAt))) {
+      const rawUpdatedAt = data.updated_at ?? (document as Character).updatedAt;
+      if (typeof rawUpdatedAt !== "string" || !Number.isFinite(Date.parse(rawUpdatedAt))) {
         throw new CharacterStorageError("Сервер не подтвердил версию героя", 502);
       }
+      const saved = normalizeCharacter({ ...document, updatedAt: rawUpdatedAt } as Character);
       revisions.set(id, saved.updatedAt);
       return saved;
     },
     async saveCharacter(character: Character, options) {
       const expected = options ? options.expectedUpdatedAt : revisions.get(character.id) ?? null;
       const { data, error, status } = await client.rpc("character_save", {
-        p_document: character,
+        p_document: compactCharacterForStorage(character),
         p_expected_updated_at: expected,
       });
       if (error) {
@@ -68,6 +70,7 @@ export function createSupabaseRepository(client: SupabaseClient): CharacterRepos
             if (server !== null && (!server || typeof server !== "object" || server.id !== character.id)) {
               throw new Error("Invalid conflict");
             }
+            if (server !== null) server = normalizeCharacter(server);
           }
           catch { throw new CharacterStorageError("Некорректный ответ о конфликте", 502); }
           throw new CharacterConflictError(character, server, expected);
@@ -78,7 +81,7 @@ export function createSupabaseRepository(client: SupabaseClient): CharacterRepos
           typeof data.updatedAt !== "string" || !Number.isFinite(Date.parse(data.updatedAt))) {
         throw new CharacterStorageError("Сервер не подтвердил сохранение героя", 502);
       }
-      const saved = { ...data.document, updatedAt: data.updatedAt } as Character;
+      const saved = normalizeCharacter({ ...data.document, updatedAt: data.updatedAt } as Character);
       revisions.set(character.id, saved.updatedAt);
       return saved;
     },
