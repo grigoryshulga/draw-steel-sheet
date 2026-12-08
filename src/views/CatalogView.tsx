@@ -8,6 +8,7 @@ import { Icon } from "../components/Icons";
 import {
   Fragment,
   lazy,
+  memo,
   Suspense,
   useContext,
   useDeferredValue,
@@ -70,6 +71,10 @@ const ART_KIND_BY_SECTION: Partial<Record<CatalogSectionId, ArtKind>> = {
   careers: "career",
   kits: "kit",
 };
+
+const SECTION_TITLE_BY_ID = new Map(
+  CATALOG_SECTIONS.map((item) => [item.id, item.title]),
+);
 
 /**
  * Единый каталог Справочника: одна полоса вкладок и один браузер карточек для
@@ -140,14 +145,34 @@ export function CatalogView({ embedded }: {
     };
   };
 
-  const entries = useMemo(
-    () => localizedCatalogEntries(catalogSectionEntries(section), locale, english).filter(
-      (entry) => !groupSlug || entry.director?.groupSlug === groupSlug,
-    ),
-    [section, groupSlug, locale, english],
+  const localizedSections = useMemo(
+    () =>
+      [...sections]
+        .sort((a, b) => Number(b.id === "glossary") - Number(a.id === "glossary"))
+        .map((catalogSection) => ({
+          section: catalogSection,
+          entries: localizedCatalogEntries(
+            catalogSectionEntries(catalogSection.id),
+            locale,
+            english,
+          ),
+        })),
+    [sections, locale, english],
   );
+  const localizedBySection = useMemo(
+    () => new Map(localizedSections.map((item) => [item.section.id, item.entries])),
+    [localizedSections],
+  );
+  const entries = useMemo(() => {
+    const list =
+      localizedBySection.get(section) ??
+      localizedCatalogEntries(catalogSectionEntries(section), locale, english);
+    return groupSlug
+      ? list.filter((entry) => entry.director?.groupSlug === groupSlug)
+      : list;
+  }, [localizedBySection, section, groupSlug, locale, english]);
   const categories = useMemo(() => [...new Set(entries.map((entry) => entry.eyebrow))], [entries]);
-  const hasEchelon = entries.some((entry) => entry.echelon);
+  const hasEchelon = useMemo(() => entries.some((entry) => entry.echelon), [entries]);
   const results = useMemo(() => {
     const matchesQuery = createLibraryMatcher(deferredQuery);
     return entries.filter((entry) =>
@@ -158,9 +183,12 @@ export function CatalogView({ embedded }: {
     );
   }, [entries, category, echelon, deferredDirectorFilters, deferredQuery]);
   const resultsKey = JSON.stringify([section, groupSlug, category, echelon, deferredDirectorFilters, deferredQuery]);
-  const selected =
-    entries.find((entry) => entry.id === id) ??
-    (isList && !compact ? results[0] : undefined);
+  const selected = useMemo(
+    () =>
+      (id ? entries.find((entry) => entry.id === id) : undefined) ??
+      (isList && !compact ? results[0] : undefined),
+    [id, entries, isList, compact, results],
+  );
 
   useEffect(() => {
     const returning =
@@ -226,17 +254,13 @@ export function CatalogView({ embedded }: {
   const globalGroups = useMemo(() => {
     if (!globalQuery) return [];
     const matchesQuery = createLibraryMatcher(globalQuery);
-    return [...sections].sort((a, b) =>
-      Number(b.id === "glossary") - Number(a.id === "glossary"),
-    )
-      .map((catalogSection) => ({
-        section: catalogSection,
-        entries: localizedCatalogEntries(catalogSectionEntries(catalogSection.id), locale, english).filter((entry) =>
-          matchesQuery(entry.search),
-        ),
+    return localizedSections
+      .map((item) => ({
+        section: item.section,
+        entries: item.entries.filter((entry) => matchesQuery(entry.search)),
       }))
       .filter((group) => group.entries.length > 0);
-  }, [globalQuery, sections, locale, english]);
+  }, [globalQuery, localizedSections]);
   const globalCount = globalGroups.reduce(
     (total, group) => total + group.entries.length,
     0,
@@ -270,7 +294,7 @@ export function CatalogView({ embedded }: {
             <Icon name="arrow-left" />
           </a>
           <span className="muted small">
-            {sectionTitle(section, CATALOG_SECTIONS.find((item) => item.id === section)?.title ?? "", locale)}
+            {sectionTitle(section, SECTION_TITLE_BY_ID.get(section) ?? "", locale)}
           </span>
         </div>
       ) : (
@@ -344,43 +368,55 @@ export function CatalogView({ embedded }: {
               key={globalQuery}
               items={globalResults}
               label={t("Результаты поиска", "Search results")}
-              initialIndex={globalResults.findIndex(({ entry }) => entry.id === browsing.current.selectedId)}
+              initialIndex={
+                browsing.current.selectedId
+                  ? globalResults.findIndex(({ entry }) => entry.id === browsing.current.selectedId)
+                  : 0
+              }
             >
-              {(pageItems) => globalGroups.map((group) => {
-                const pageEntries = pageItems.filter((item) => item.section === group.section.id);
-                return pageEntries.length > 0 ? (
-                  <section className="catalog-global-group" key={group.section.id}>
-                    <h3>
-                      {sectionTitle(group.section.id, group.section.title, locale)}
-                      <span>{group.entries.length}</span>
-                    </h3>
-                    <div className="catalog-global-rows">
-                      {pageEntries.map(({ entry }) => (
-                        <a
-                          key={`${group.section.id}-${entry.id}`}
-                          className="catalog-global-row"
-                          href={globalHref(group.section.id, entry)}
-                          onClick={() => {
-                            if (!compact) setQuery("");
-                          }}
-                        >
-                          <span className="catalog-global-name">{locale === "en" ? entry.originalName || entry.name : entry.name}</span>
-                          {entry.eyebrow && (
-                            <span className="catalog-global-eyebrow">
-                              {entry.eyebrow}
-                            </span>
-                          )}
-                          {entry.summary && (
-                            <span className="catalog-global-excerpt">
-                              {entry.summary}
-                            </span>
-                          )}
-                        </a>
-                      ))}
-                    </div>
-                  </section>
-                ) : null;
-              })}
+              {(pageItems) => {
+                const pageBySection = new Map<CatalogSectionId, CatalogBrowserEntry[]>();
+                for (const item of pageItems) {
+                  const bucket = pageBySection.get(item.section);
+                  if (bucket) bucket.push(item.entry);
+                  else pageBySection.set(item.section, [item.entry]);
+                }
+                return globalGroups.map((group) => {
+                  const pageEntries = pageBySection.get(group.section.id);
+                  return pageEntries?.length ? (
+                    <section className="catalog-global-group" key={group.section.id}>
+                      <h3>
+                        {sectionTitle(group.section.id, group.section.title, locale)}
+                        <span>{group.entries.length}</span>
+                      </h3>
+                      <div className="catalog-global-rows">
+                        {pageEntries.map((entry) => (
+                          <a
+                            key={`${group.section.id}-${entry.id}`}
+                            className="catalog-global-row"
+                            href={globalHref(group.section.id, entry)}
+                            onClick={() => {
+                              if (!compact) setQuery("");
+                            }}
+                          >
+                            <span className="catalog-global-name">{locale === "en" ? entry.originalName || entry.name : entry.name}</span>
+                            {entry.eyebrow && (
+                              <span className="catalog-global-eyebrow">
+                                {entry.eyebrow}
+                              </span>
+                            )}
+                            {entry.summary && (
+                              <span className="catalog-global-excerpt">
+                                {entry.summary}
+                              </span>
+                            )}
+                          </a>
+                        ))}
+                      </div>
+                    </section>
+                  ) : null;
+                });
+              }}
             </PaginatedResults>
           )}
         </div>
@@ -524,7 +560,11 @@ export function CatalogView({ embedded }: {
                     key={resultsKey}
                     items={results}
                     label={t("Каталог", "Catalog")}
-                    initialIndex={results.findIndex((entry) => entry.id === (id || browsing.current.selectedId))}
+                    initialIndex={
+                      id || browsing.current.selectedId
+                        ? results.findIndex((entry) => entry.id === (id || browsing.current.selectedId))
+                        : 0
+                    }
                   >
                     {(pageItems) => (
                       <ReferenceList
@@ -653,7 +693,13 @@ export function CatalogEntryDetail({ entry, characterId }: { entry: CatalogEntry
   } />;
 }
 
-export function CatalogGlossaryEntry({ entry, selected }: { entry: GlossaryEntry; selected: boolean }) {
+export const CatalogGlossaryEntry = memo(function CatalogGlossaryEntry({
+  entry,
+  selected,
+}: {
+  entry: GlossaryEntry;
+  selected: boolean;
+}) {
   const { locale } = useLocale();
   const inherited = useArticleLocale();
   const available = Boolean(entry.hasEnglishDefinition);
@@ -667,4 +713,4 @@ export function CatalogGlossaryEntry({ entry, selected }: { entry: GlossaryEntry
       <GlossaryDefinition entry={entry} />
     </article>
   </ArticleLanguageScope>;
-}
+});

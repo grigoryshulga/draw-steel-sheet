@@ -3,10 +3,8 @@ import { lazy, Suspense, useMemo, useState, type KeyboardEvent, type ReactNode }
 import { addCatalogEntry } from "../lib/catalog-character";
 import { inventoryItemName } from "../lib/inventory-display";
 import { kitDisplayName, kitDisplayBonus, kitDisplayEquipment, kitDisplaySignature, kitDisplayStorm, kitDisplayValue } from "../lib/kit-display";
-import { ItemAbilitiesEditor } from "../components/ItemAbilitiesEditor";
 import { MarkdownPreview } from "../components/MarkdownPreview";
-import { RuleArticleReader } from "../components/rules/RuleArticleReader";
-import { catalogSectionEntries } from "../data/reference-catalog";
+import { ReadingSkeleton } from "../components/rules/ReadingSkeleton";
 import { ItemEffectsEditor, ItemEffectsSummary } from "../components/ItemEffectsEditor";
 import { normalizeItemEffects } from "../lib/item-effects";
 import { Icon } from "../components/Icons";
@@ -35,12 +33,41 @@ import { AbilityCardContent } from "../components/AbilityCard";
 import { CalculationToggle } from "../components/rules/CalculationInline";
 import { CardDetailModal } from "../components/CardDetailModal";
 import { FeatureEquipmentFields } from "../components/FeatureEquipmentFields";
-import { KitPicker } from "./sheet/KitPicker";
 import { useApp } from "../state/AppContext";
 import type { Ability, InventoryItem, ItemCategory, ItemEffect } from "../types";
 import "./InventoryView.css";
 
-const InventoryCatalogPicker = lazy(() => import("./InventoryCatalogPicker").then(module => ({ default: module.InventoryCatalogPicker })));
+const InventoryCatalogPicker = lazy(() =>
+  import("./InventoryCatalogPicker").then((module) => ({
+    default: module.InventoryCatalogPicker,
+  })),
+);
+const ItemAbilitiesEditor = lazy(() =>
+  import("../components/ItemAbilitiesEditor").then((module) => ({
+    default: module.ItemAbilitiesEditor,
+  })),
+);
+const KitPicker = lazy(() =>
+  import("./sheet/KitPicker").then((module) => ({ default: module.KitPicker })),
+);
+const RuleArticleReader = lazy(() =>
+  import("../components/rules/RuleArticleReader").then((module) => ({
+    default: module.RuleArticleReader,
+  })),
+);
+const KitCatalogRulesReader = lazy(async () => {
+  const [{ RuleArticleReader: Reader }, { catalogSectionEntries }] = await Promise.all([
+    import("../components/rules/RuleArticleReader"),
+    import("../data/reference-catalog"),
+  ]);
+  return {
+    default: function KitCatalogRulesReader({ kit }: { kit: Kit }) {
+      const entry = catalogSectionEntries("kits").find((item) => item.name === kit.name);
+      if (!entry?.articleId) return null;
+      return <Reader articleId={entry.articleId} entityName={entry.entityName} />;
+    },
+  };
+});
 
 const CATEGORY_META: { key: ItemCategory; label: string }[] = [
   { key: "gear", label: "Снаряжение" },
@@ -121,7 +148,6 @@ function KitFeature({ kit, showBonuses, onOpenSignature, children }: {
   const signature = kitDisplaySignature(kit, locale);
   const [animal, storm, damage] = kitDisplayStorm(kit, locale);
   const [rulesOpen, setRulesOpen] = useState(false);
-  const entry = catalogSectionEntries("kits").find((item) => item.name === kit.name);
   return (
     <>
       {!!kit.variants?.length && <p className="inv-kit-hint">{t("Выберите конкретный комплект", "Choose a specific kit")}: {kit.variants.map((variant) => kitDisplayName(variant.name, locale)).join(", ")}. {t("Бонусы зависят от этого выбора.", "Bonuses depend on this choice.")}</p>}
@@ -148,12 +174,18 @@ function KitFeature({ kit, showBonuses, onOpenSignature, children }: {
             {signature}
           </Button>
         )}
-        {entry && <Button size="sm" variant="ghost" icon="book" iconOnly aria-label={t(`Правила комплекта «${kit.name}»`, `Kit rules: ${kitDisplayName(kit.name, locale)}`)}
-          title={t(`Правила комплекта «${kit.name}»`, `Kit rules: ${kitDisplayName(kit.name, locale)}`)} onClick={() => setRulesOpen(true)} />}
+        <Button size="sm" variant="ghost" icon="book" iconOnly aria-label={t(`Правила комплекта «${kit.name}»`, `Kit rules: ${kitDisplayName(kit.name, locale)}`)}
+          title={t(`Правила комплекта «${kit.name}»`, `Kit rules: ${kitDisplayName(kit.name, locale)}`)} onClick={() => setRulesOpen(true)} />
         {children}
       </div>
-      {rulesOpen && entry?.articleId && <CardDetailModal open onClose={() => setRulesOpen(false)} title={kitDisplayName(kit.name, locale)} wide>
-        <RuleArticleReader articleId={entry.articleId} entityName={entry.entityName} />
+      {rulesOpen && <CardDetailModal open onClose={() => setRulesOpen(false)} title={kitDisplayName(kit.name, locale)} wide>
+        <Suspense fallback={<ReadingSkeleton />}>
+          {kit.articleId ? (
+            <RuleArticleReader articleId={kit.articleId} entityName={kit.familyId ? kit.name : undefined} />
+          ) : (
+            <KitCatalogRulesReader kit={kit} />
+          )}
+        </Suspense>
       </CardDetailModal>}
     </>
   );
@@ -681,7 +713,11 @@ export function InventoryView() {
         <Field label={t("Бонусы предмета", "Item bonuses")}>
           <ItemEffectsEditor effects={draft.effects} onChange={(effects) => setDraft((current) => ({ ...current, effects }))} />
         </Field>
-        <ItemAbilitiesEditor value={draft.abilityIds} onChange={(abilityIds) => setDraft(current => ({ ...current, abilityIds }))} />
+        {dialogOpen && (
+          <Suspense fallback={null}>
+            <ItemAbilitiesEditor value={draft.abilityIds} onChange={(abilityIds) => setDraft(current => ({ ...current, abilityIds }))} />
+          </Suspense>
+        )}
 
         {editing?.catalogId && (
           <a className="inv-item-rules" href={catalogHref(editing)}>
@@ -736,19 +772,21 @@ export function InventoryView() {
       }} /></Suspense>}
 
       {kitPickerTarget && (
-        <KitPicker
-          open
-          character={character}
-          secondary={kitPickerTarget === "secondary"}
-          title={isTactician ? kitPickerTarget === "secondary" ? t("Второй комплект", "Second kit") : t("Первый комплект", "First kit") : t("Комплекты", "Kits")}
-          onClose={() => setKitPickerTarget(null)}
-          onSelect={(kit) => {
-            if (applyKit(kit.name, kitPickerTarget === "secondary")) {
-              setKitPickerTarget(null);
-              notify(t(`Комплект «${kit.name}» выбран`, `Selected kit “${kit.name}”`), "success");
-            }
-          }}
-        />
+        <Suspense fallback={null}>
+          <KitPicker
+            open
+            character={character}
+            secondary={kitPickerTarget === "secondary"}
+            title={isTactician ? kitPickerTarget === "secondary" ? t("Второй комплект", "Second kit") : t("Первый комплект", "First kit") : t("Комплекты", "Kits")}
+            onClose={() => setKitPickerTarget(null)}
+            onSelect={(kit) => {
+              if (applyKit(kit.name, kitPickerTarget === "secondary")) {
+                setKitPickerTarget(null);
+                notify(t(`Комплект «${kit.name}» выбран`, `Selected kit “${kit.name}”`), "success");
+              }
+            }}
+          />
+        </Suspense>
       )}
       {manualKit && <CardDetailModal open title={t("Свой комплект", "Custom kit")} onClose={() => setManualKit(null)} footer={<>
         <Button variant="ghost" onClick={() => setManualKit(null)}>{t("Отмена", "Cancel")}</Button>

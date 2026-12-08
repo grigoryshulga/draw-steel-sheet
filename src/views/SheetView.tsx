@@ -1,11 +1,12 @@
 import { useLocale } from "../i18n/locale";
 import type { ComponentType, ReactNode } from "react";
-import { lazy, Suspense, useCallback, useEffect, useState } from "react";
+import { lazy, memo, Suspense, useCallback, useEffect, useMemo, useState } from "react";
 import { Icon, type IconName } from "../components/Icons";
-import { Button } from "../components/ui";
+import { Button, Panel } from "../components/ui";
 import { onSheetTabRequest } from "../lib/sheet-tabs";
 import { useMediaQuery } from "../lib/hooks";
 import { currentRuntime } from "../lib/runtime";
+import { activeStormwightKit } from "../lib/stormwight-forms";
 import { combatPhaseLabel } from "../lib/tables/combat";
 import type { TableCombatLink } from "../types";
 import { EN_TAB_LABELS, type HeroTab } from "../navigation";
@@ -16,17 +17,83 @@ import { HeaderPanel } from "./sheet/HeaderPanel";
 import { SkillsPanel } from "./sheet/SkillsPanel";
 import { VitalsPanel } from "./sheet/VitalsPanel";
 import { ResourcesPanel } from "./sheet/ResourcesPanel";
-import { FuryFerocityTracker } from "./sheet/FuryFerocityTracker";
-import { StormwightFormPanel } from "./sheet/StormwightFormPanel";
 import "./SheetView.css";
 import "./sheet/Workspace.css";
 import "./sheet/SheetLayout.css";
 import "./sheet/SheetFrame.css";
 import "./SheetAtmosphere.css";
 
+const MemoConditionsPanel = memo(ConditionsPanel);
+
 const SheetPerksPanel = lazy(() => import("./sheet/SheetPerksPanel").then(module => ({ default: module.SheetPerksPanel })));
 const SheetFeaturesPanel = lazy(() => import("./sheet/SheetFeaturesPanel").then(module => ({ default: module.SheetFeaturesPanel })));
-const ClassMechanicsPanel = lazy(() => import("./sheet/ClassMechanicsPanel").then(module => ({ default: module.ClassMechanicsPanel })));
+const FuryFerocityTracker = lazy(() =>
+  import("./sheet/FuryFerocityTracker").then((module) => ({
+    default: module.FuryFerocityTracker,
+  })),
+);
+const StormwightFormPanel = lazy(() =>
+  import("./sheet/StormwightFormPanel").then((module) => ({
+    default: module.StormwightFormPanel,
+  })),
+);
+
+const loadClassMechanicsCss = () => import("./sheet/ClassMechanicsPanel.css");
+const loadNullTalentPanels = () =>
+  Promise.all([loadClassMechanicsCss(), import("./sheet/class-mechanics/NullTalentPanels")]).then(
+    ([, module]) => module,
+  );
+const loadRoutinesMagicPanels = () =>
+  Promise.all([loadClassMechanicsCss(), import("./sheet/class-mechanics/RoutinesMagicPanels")]).then(
+    ([, module]) => module,
+  );
+const loadTargetsPrayerPanels = () =>
+  Promise.all([loadClassMechanicsCss(), import("./sheet/class-mechanics/TargetsPrayerPanels")]).then(
+    ([, module]) => module,
+  );
+
+const NullPanels = lazy(() =>
+  loadNullTalentPanels().then((module) => ({ default: module.NullPanels })),
+);
+const TalentPanel = lazy(() =>
+  loadNullTalentPanels().then((module) => ({ default: module.TalentPanel })),
+);
+const TroubadourPanel = lazy(() =>
+  loadRoutinesMagicPanels().then((module) => ({ default: module.TroubadourPanel })),
+);
+const ElementalistPanel = lazy(() =>
+  loadRoutinesMagicPanels().then((module) => ({ default: module.ElementalistPanel })),
+);
+const CensorPanel = lazy(() =>
+  loadTargetsPrayerPanels().then((module) => ({ default: module.CensorPanel })),
+);
+const TacticianPanel = lazy(() =>
+  loadTargetsPrayerPanels().then((module) => ({ default: module.TacticianPanel })),
+);
+const ConduitPanel = lazy(() =>
+  loadTargetsPrayerPanels().then((module) => ({ default: module.ConduitPanel })),
+);
+
+const CLASS_MECHANICS_PANELS: Record<string, ComponentType> = {
+  "Нуль": NullPanels,
+  "Талант": TalentPanel,
+  "Трубадур": TroubadourPanel,
+  "Элементалист": ElementalistPanel,
+  "Цензор": CensorPanel,
+  "Тактик": TacticianPanel,
+  "Проводник": ConduitPanel,
+};
+
+const SheetClassMechanicsPanel = memo(function SheetClassMechanicsPanel() {
+  const { character } = useApp();
+  const Component = CLASS_MECHANICS_PANELS[character.className];
+  if (!Component) return null;
+  return (
+    <Suspense fallback={null}>
+      <Component />
+    </Suspense>
+  );
+});
 
 const SheetAbilitiesPanel = lazy(() =>
   import("./sheet/SheetAbilitiesPanel").then(module => ({ default: module.SheetAbilitiesPanel })),
@@ -71,7 +138,7 @@ const combatPhaseEnglish = { ready: "Waiting for turn", active: "Your turn", don
 
 const PANELS: Record<PanelId, ComponentType> = {
   characteristics: CharacteristicsPanel,
-  conditions: ConditionsPanel,
+  conditions: MemoConditionsPanel,
   abilities: SheetAbilitiesPanel,
   features: SheetFeaturesPanel,
   perks: SheetPerksPanel,
@@ -80,8 +147,10 @@ const PANELS: Record<PanelId, ComponentType> = {
   resources: ResourcesPanel,
   ferocity: FuryFerocityTracker,
   "stormwight-form": StormwightFormPanel,
-  classMechanics: ClassMechanicsPanel,
+  classMechanics: SheetClassMechanicsPanel,
 };
+
+const LAZY_PANELS = new Set<PanelId>(["abilities", "features", "perks", "ferocity", "stormwight-form"]);
 
 /** Порядок блоков в колонках; на узком экране их переупорядочивает CSS. */
 const MAIN: PanelId[] = ["vitals", "characteristics", "perks", "features"];
@@ -96,11 +165,26 @@ const SHEET_TABS: { id: HeroTab; label: string; icon: IconName }[] = [
   { id: "companions", label: "Спутники", icon: "users" },
 ];
 
-function Blocks({ ids }: { ids: PanelId[] }) {
+const StormwightFormFallback = memo(function StormwightFormFallback() {
+  const { t } = useLocale();
+  return (
+    <Panel
+      title={t("Формы Буревестника", "Stormwight forms")}
+      icon="spark"
+      className="stormwight-form"
+      bodyClassName="stormwight-form-body"
+    >
+      {null}
+    </Panel>
+  );
+});
+
+const Blocks = memo(function Blocks({ ids }: { ids: PanelId[] }) {
   return (
     <>
       {ids.map((id) => {
         const Component = PANELS[id];
+        const fallback = id === "stormwight-form" ? <StormwightFormFallback /> : null;
         return (
           <section
             key={id}
@@ -109,33 +193,52 @@ function Blocks({ ids }: { ids: PanelId[] }) {
             className="sheet-block"
             data-panel={id}
           >
-            {(id === "abilities" || id === "classMechanics" || id === "features" || id === "perks") ? <Suspense fallback={null}><Component /></Suspense> : <Component />}
+            {LAZY_PANELS.has(id) ? (
+              <Suspense fallback={fallback}>
+                <Component />
+              </Suspense>
+            ) : (
+              <Component />
+            )}
           </section>
         );
       })}
     </>
   );
-}
+});
 
-function Column({ className, ids }: { className: string; ids: PanelId[] }) {
+const Column = memo(function Column({ className, ids }: { className: string; ids: PanelId[] }) {
   return (
     <div className={`sheet-col ${className}`}>
       <Blocks ids={ids} />
     </div>
   );
-}
+});
 
 type SheetViewProps = { tab: HeroTab; tools?: ReactNode; onDevelopmentDirtyChange?: (dirty: boolean) => void };
 
 function SheetWorkspace({ tab, tools, onDevelopmentDirtyChange }: SheetViewProps) {
   const { t } = useLocale();
-  const { character, performGameAction, goTo } = useApp();
+  const { character, performGameAction, goTo, readOnly = false } = useApp();
   const [developmentDirty, setDevelopmentDirty] = useState(false);
   const compact = useMediaQuery("(max-width: 700px)");
   const updateDevelopmentDirty = useCallback((dirty: boolean) => {
     setDevelopmentDirty(dirty);
     onDevelopmentDirtyChange?.(dirty);
   }, [onDevelopmentDirtyChange]);
+  const showClassMechanics = character.className in CLASS_MECHANICS_PANELS;
+  const showFerocity = !readOnly && character.className === "Неистовый";
+  const showStormwightForm = !readOnly && Boolean(activeStormwightKit(character));
+  const sideIds = useMemo(
+    () =>
+      SIDE.filter((id) => {
+        if (id === "classMechanics") return showClassMechanics;
+        if (id === "ferocity") return showFerocity;
+        if (id === "stormwight-form") return showStormwightForm;
+        return true;
+      }),
+    [showClassMechanics, showFerocity, showStormwightForm],
+  );
 
   const switchTab = (next: HeroTab) => {
     if (next === tab) return;
@@ -247,7 +350,7 @@ function SheetWorkspace({ tab, tools, onDevelopmentDirtyChange }: SheetViewProps
               <div className="sheet-layout">
                 <div className="sheet-columns">
                   <Column className="sheet-col-main" ids={MAIN} />
-                  <Column className="sheet-col-side" ids={SIDE} />
+                  <Column className="sheet-col-side" ids={sideIds} />
                 </div>
                 <Column className="sheet-col-full" ids={FULL_WIDTH} />
               </div>
@@ -282,11 +385,18 @@ export function SheetReadOnlyView({ sections, combat }: {
   const { t } = useLocale();
   const heroShared = sections.includes("hero");
   const developmentShared = sections.includes("development");
-  const filter = (ids: PanelId[]) => ids.filter((id) =>
-    ["vitals", "resources", "conditions"].includes(id) ||
-    (["characteristics", "abilities", "features"].includes(id) && heroShared) ||
-    (["perks", "skills"].includes(id) && developmentShared),
-  );
+  const { mainIds, sideIds, fullIds } = useMemo(() => {
+    const filter = (ids: PanelId[]) => ids.filter((id) =>
+      ["vitals", "resources", "conditions"].includes(id) ||
+      (["characteristics", "abilities", "features"].includes(id) && heroShared) ||
+      (["perks", "skills"].includes(id) && developmentShared),
+    );
+    return {
+      mainIds: filter(MAIN),
+      sideIds: filter(SIDE),
+      fullIds: filter(FULL_WIDTH),
+    };
+  }, [heroShared, developmentShared]);
   return <div className="sheet-view sheet-workspace-view shared-sheet-preview" data-hero-shared={heroShared}>
     <div className="shared-sheet-identity">
       <span>{character.ancestry} · {character.className} · {t(`${character.level}-й уровень`, `Level ${character.level}`)}</span>
@@ -298,10 +408,10 @@ export function SheetReadOnlyView({ sections, combat }: {
     <div className="sheet-layout-host">
       <div className="sheet-layout">
         <div className="sheet-columns">
-          <Column className="sheet-col-main" ids={filter(MAIN)} />
-          <Column className="sheet-col-side" ids={filter(SIDE)} />
+          <Column className="sheet-col-main" ids={mainIds} />
+          <Column className="sheet-col-side" ids={sideIds} />
         </div>
-        <Column className="sheet-col-full" ids={filter(FULL_WIDTH)} />
+        <Column className="sheet-col-full" ids={fullIds} />
       </div>
     </div>
     {!heroShared && <p className="muted">{t("Игрок открыл только основные показатели. Остальные разделы листа скрыты.", "The player shared only basic stats. Other sections of this sheet are private.")}</p>}

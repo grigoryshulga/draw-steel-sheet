@@ -2,7 +2,7 @@ import { EnglishHeroAbility } from "../../components/rules/EnglishHeroAbility";
 import { findAbilityOriginal, mechanicAbilityName, useAbilityCatalog, useAbilityOriginal } from "../../components/abilityOriginal";
 import { useArticleLocale, useLocale, useRuleLanguage } from "../../i18n/locale";
 import { ArticleLanguageSwitch } from "../../components/LanguageSwitch";
-import { lazy, Suspense, useMemo, useRef, useState, type ReactNode } from "react";
+import { lazy, memo, Suspense, useCallback, useMemo, useRef, useState, type ReactNode } from "react";
 import { Icon } from "../../components/Icons";
 import { AbilityCard } from "../../components/AbilityCard";
 import { AbilityFacts, type AbilitySheetView } from "../../components/rules/AbilitySheet";
@@ -20,7 +20,7 @@ import { kindLabel } from "../../data/actions";
 import { useApp } from "../../state/AppContext";
 import { missingClassFeatureAbilities } from "../../lib/class-feature-abilities";
 import { itemAbilityEntries } from "../../lib/item-abilities";
-import type { Ability } from "../../types";
+import type { Ability, Character } from "../../types";
 import {
   blankAbility,
   kindTone,
@@ -36,6 +36,8 @@ import {
   ancestryAbilitySource,
   subclassAbilitySource,
   subclassAbilitySources,
+  type AncestryAbilitySources,
+  type SubclassAbilitySources,
 } from "../../lib/ability-origin";
 import {
   ancestryAbilityEntries,
@@ -124,10 +126,70 @@ function AncestryFeatureChoices() {
   );
 }
 
+interface ItemAbilitySource {
+  label: string;
+  value: string;
+  text: string;
+}
+
+const SheetAbilityCardItem = memo(function SheetAbilityCardItem({
+  ability,
+  character,
+  itemSource,
+  origin,
+  readOnly,
+  favorite,
+  favoriteLabel,
+  onToggleFavorite,
+  onOpenAbility,
+}: {
+  ability: Ability;
+  character: Character;
+  itemSource?: ItemAbilitySource;
+  origin?: { label: string; value?: string } | null;
+  readOnly: boolean;
+  favorite: boolean;
+  favoriteLabel: string;
+  onToggleFavorite: (abilityId: string) => void;
+  onOpenAbility: (ability: Ability) => void;
+}) {
+  const onOpen = useCallback(() => onOpenAbility(ability), [onOpenAbility, ability]);
+  const headerAction = useMemo(() => {
+    if (readOnly) return undefined;
+    return (
+      <Button
+        size="sm"
+        variant="ghost"
+        icon="bookmark"
+        iconOnly
+        className="sheet-ability-favorite"
+        aria-pressed={favorite}
+        onClick={() => onToggleFavorite(ability.id)}
+      >
+        {favoriteLabel}
+      </Button>
+    );
+  }, [readOnly, favorite, favoriteLabel, onToggleFavorite, ability.id]);
+  const details = useMemo(
+    () => (itemSource ? <p className="small muted">{itemSource.text}</p> : undefined),
+    [itemSource],
+  );
+  return (
+    <AbilityCard
+      ability={ability}
+      character={character}
+      origin={origin}
+      headerAction={headerAction}
+      details={details}
+      onOpen={onOpen}
+      openOnCardClick
+    />
+  );
+});
+
 /** Компактный справочник способностей внизу листа, сгруппированный по типу действия. */
 export function SheetAbilitiesPanel() {
   const { t, locale } = useLocale();
-  const catalog = useAbilityCatalog();
   const { character, update, notify, readOnly } = useApp();
   const [selected, setSelected] = useState<Ability | null>(null);
   const [addMode, setAddMode] = useState<AddMode>(null);
@@ -136,6 +198,7 @@ export function SheetAbilitiesPanel() {
   const [compactSections, setCompactSections] = useState(() => new Set(["favorites"]));
   const [filter, setFilter] = useState<AbilitySheetFilter>("all");
   const [query, setQuery] = useState("");
+  const catalog = useAbilityCatalog(locale === "en" || /[a-z]/i.test(query));
   const searchInput = useRef<HTMLInputElement>(null);
   const [editing, setEditing] = useState<{
     ability: Ability;
@@ -143,10 +206,19 @@ export function SheetAbilitiesPanel() {
   } | null>(null);
   const abilities = character.abilities;
   const itemEntries = useMemo(() => itemAbilityEntries(character), [character]);
-  const itemSource = (ability: Ability) => {
-    const entry = itemEntries.find(entry => entry.ability.id === ability.id);
-    return entry ? { label: "Предмет", value: entry.itemName, text: `Предмет · ${entry.itemName}` } : undefined;
-  };
+  const itemSourceById = useMemo(() => {
+    const map = new Map<string, ItemAbilitySource>();
+    for (const entry of itemEntries) {
+      if (!map.has(entry.ability.id)) {
+        map.set(entry.ability.id, {
+          label: "Предмет",
+          value: entry.itemName,
+          text: `Предмет · ${entry.itemName}`,
+        });
+      }
+    }
+    return map;
+  }, [itemEntries]);
   // Способности происхождения не хранятся в `character.abilities`: их выдаёт
   // выбранная черта или знаковая черта. Для листа это такие же карточки,
   // поэтому они вливаются в общий список до фильтра и поиска.
@@ -159,6 +231,10 @@ export function SheetAbilitiesPanel() {
     [ancestryEntries],
   );
   const classGrants = useMemo(() => missingClassFeatureAbilities(character), [character]);
+  const classGrantIds = useMemo(
+    () => new Set(classGrants.map((grant) => grant.id)),
+    [classGrants],
+  );
   const sheetAbilities = useMemo(
     () => [
       ...abilities,
@@ -168,8 +244,14 @@ export function SheetAbilitiesPanel() {
     ],
     [abilities, classGrants, ancestryEntries, itemEntries],
   );
-  const favoriteIds = new Set(character.favoriteAbilityIds);
-  const favorites = sheetAbilities.filter(ability => favoriteIds.has(ability.id));
+  const favoriteIds = useMemo(
+    () => new Set(character.favoriteAbilityIds),
+    [character.favoriteAbilityIds],
+  );
+  const favorites = useMemo(
+    () => sheetAbilities.filter((ability) => favoriteIds.has(ability.id)),
+    [sheetAbilities, favoriteIds],
+  );
   // Карта «способность → подкласс» не зависит от поиска и фильтра, поэтому
   // считается один раз на героя.
   const subclassSources = useMemo(
@@ -180,28 +262,48 @@ export function SheetAbilitiesPanel() {
     () => ancestryFeatureChoicesForSheet(character),
     [character],
   );
-  const filterOptions = abilityFilterOptions(
-    sheetAbilities,
-    subclassSources,
-    ancestrySources,
+  const filterOptions = useMemo(
+    () => abilityFilterOptions(sheetAbilities, subclassSources, ancestrySources),
+    [sheetAbilities, subclassSources, ancestrySources],
   );
   // Удаление последней способности категории не должно оставлять пустой лист:
   // неизвестный фильтр откатывается к «Все».
-  const activeFilter = filterOptions.some((option) => option.key === filter)
-    ? filter
-    : "all";
-  const layout = sheetAbilityLayout(
-    sheetAbilities,
-    activeFilter,
-    query,
-    subclassSources,
-    ancestrySources,
+  const activeFilter = useMemo(
+    () => (filterOptions.some((option) => option.key === filter) ? filter : "all"),
+    [filterOptions, filter],
   );
-  const englishNeedle = query.trim().toLowerCase();
-  const englishMatches = englishNeedle ? layout.groups.flatMap(group => group.items).filter(ability => findAbilityOriginal(ability, catalog)?.originalName?.toLowerCase().includes(englishNeedle)) : [];
-  const matchedIds = new Set(englishMatches.map(ability => ability.id));
-  const groups = layout.groups.map(group => ({ ...group, items: group.items.filter(ability => !matchedIds.has(ability.id)) })).filter(group => group.items.length);
-  const topMatches = [...layout.topMatches, ...englishMatches];
+  const layout = useMemo(
+    () =>
+      sheetAbilityLayout(
+        sheetAbilities,
+        activeFilter,
+        query,
+        subclassSources,
+        ancestrySources,
+      ),
+    [sheetAbilities, activeFilter, query, subclassSources, ancestrySources],
+  );
+  const { groups, topMatches } = useMemo(() => {
+    const englishNeedle = query.trim().toLowerCase();
+    if (!englishNeedle) {
+      return { groups: layout.groups, topMatches: layout.topMatches };
+    }
+    const englishMatches = layout.groups
+      .flatMap((group) => group.items)
+      .filter((ability) =>
+        findAbilityOriginal(ability, catalog)?.originalName?.toLowerCase().includes(englishNeedle),
+      );
+    if (englishMatches.length === 0) {
+      return { groups: layout.groups, topMatches: layout.topMatches };
+    }
+    const matchedIds = new Set(englishMatches.map((ability) => ability.id));
+    return {
+      groups: layout.groups
+        .map((group) => ({ ...group, items: group.items.filter((ability) => !matchedIds.has(ability.id)) }))
+        .filter((group) => group.items.length),
+      topMatches: [...layout.topMatches, ...englishMatches],
+    };
+  }, [layout, query, catalog]);
   const visible = layout.visible;
   const hasFilter = filterOptions.length > 2;
   const hasQuery = query.trim().length > 0;
@@ -209,41 +311,57 @@ export function SheetAbilitiesPanel() {
   const totalVisible = visible;
 
   function derivedNote(ability: Ability) {
-    if (classGrants.some((grant) => grant.id === ability.id)) return t("Выдана особенностью класса", "Granted by a class feature");
-    if (itemSource(ability)) return t("Доступна, пока предмет экипирован", "Available while the item is equipped");
+    if (classGrantIds.has(ability.id)) return t("Выдана особенностью класса", "Granted by a class feature");
+    if (itemSourceById.has(ability.id)) return t("Доступна, пока предмет экипирован", "Available while the item is equipped");
     if (ancestryAbilitySource(ancestrySources, ability)) return t("Выдана происхождением", "Granted by ancestry");
   }
+
+  const toggleFavorite = useCallback(
+    (abilityId: string) =>
+      update((current) => {
+        const ids = new Set(current.favoriteAbilityIds);
+        if (!ids.delete(abilityId)) ids.add(abilityId);
+        return { ...current, favoriteAbilityIds: [...ids] };
+      }),
+    [update],
+  );
+
+  const openAbility = useCallback((ability: Ability) => setSelected(ability), []);
+
+  const favoriteLabelFor = (ability: Ability, favorite: boolean) =>
+    `${favorite ? t("Убрать из избранного", "Remove from favorites") : t("Добавить в избранное", "Add to favorites")}: ${(locale === "en" ? mechanicAbilityName(ability, catalog) : ability.name) || t("Без названия", "Untitled")}`;
 
   const favoriteAction = (ability: Ability) => {
     if (readOnly) return undefined;
     const favorite = favoriteIds.has(ability.id);
     return <Button size="sm" variant="ghost" icon="bookmark" iconOnly
       className="sheet-ability-favorite" aria-pressed={favorite}
-      onClick={() => update(current => {
-        const ids = new Set(current.favoriteAbilityIds);
-        if (!ids.delete(ability.id)) ids.add(ability.id);
-        return { ...current, favoriteAbilityIds: [...ids] };
-      })}>
-      {`${favorite ? t("Убрать из избранного", "Remove from favorites") : t("Добавить в избранное", "Add to favorites")}: ${(locale === "en" ? mechanicAbilityName(ability, catalog) : ability.name) || t("Без названия", "Untitled")}`}
+      onClick={() => toggleFavorite(ability.id)}>
+      {favoriteLabelFor(ability, favorite)}
     </Button>;
   };
 
   const renderAbilityCard = (ability: Ability) => {
-    const source = itemSource(ability);
-    return <AbilityCard
-      key={ability.id}
-      ability={ability}
-      character={character}
-      origin={
-        source ??
-        subclassAbilitySource(subclassSources, ability) ??
-        ancestryAbilitySource(ancestrySources, ability)
-      }
-      headerAction={favoriteAction(ability)}
-      details={source && <p className="small muted">{source.text}</p>}
-      onOpen={() => openAbility(ability)}
-      openOnCardClick
-    />
+    const source = itemSourceById.get(ability.id);
+    const favorite = favoriteIds.has(ability.id);
+    return (
+      <SheetAbilityCardItem
+        key={ability.id}
+        ability={ability}
+        character={character}
+        itemSource={source}
+        origin={
+          source ??
+          subclassAbilitySource(subclassSources, ability) ??
+          ancestryAbilitySource(ancestrySources, ability)
+        }
+        readOnly={Boolean(readOnly)}
+        favorite={favorite}
+        favoriteLabel={readOnly ? "" : favoriteLabelFor(ability, favorite)}
+        onToggleFavorite={toggleFavorite}
+        onOpenAbility={openAbility}
+      />
+    );
   };
 
   const toggleGroup = (key: string) =>
@@ -259,8 +377,6 @@ export function SheetAbilitiesPanel() {
       if (!next.delete(key)) next.add(key);
       return next;
     });
-
-  const openAbility = (ability: Ability) => setSelected(ability);
 
   const addAbility = (ability: Ability, message: string) => {
     update((c) => ({ ...c, abilities: [...c.abilities, ability] }));
@@ -457,7 +573,9 @@ export function SheetAbilitiesPanel() {
           ability={selected}
           derivedNote={derivedNote(selected)}
           favoriteAction={favoriteAction(selected)}
-          itemOrigin={itemSource(selected)}
+          itemOrigin={itemSourceById.get(selected.id)}
+          subclassSources={subclassSources}
+          ancestrySources={ancestrySources}
           onClose={() => setSelected(null)}
           onEdit={() => {
             setEditing({ ability: selected, isNew: false });
@@ -516,6 +634,8 @@ export function SheetAbilitiesPanel() {
 function AbilityDetailModal({
   ability,
   itemOrigin,
+  subclassSources,
+  ancestrySources,
   derivedNote,
   favoriteAction,
   onClose,
@@ -524,7 +644,9 @@ function AbilityDetailModal({
   onDelete,
 }: {
   ability: Ability;
-  itemOrigin?: { label: string; value: string; text: string };
+  itemOrigin?: ItemAbilitySource;
+  subclassSources: SubclassAbilitySources;
+  ancestrySources: AncestryAbilitySources;
   derivedNote?: string;
   favoriteAction?: ReactNode;
   onClose: () => void;
@@ -539,14 +661,6 @@ function AbilityDetailModal({
   const [showCalculations, setShowCalculations] = useState(false);
   const original = useAbilityOriginal(ability);
   const { language, setLanguage, available } = useRuleLanguage(ability.originalId || ability.id, original?.originalDescription);
-  const subclassSources = useMemo(
-    () => subclassAbilitySources(character),
-    [character],
-  );
-  const ancestrySources = useMemo(
-    () => ancestryAbilitySourcesFrom(ancestryAbilityEntries(character)),
-    [character],
-  );
   const origin =
     itemOrigin ??
     subclassAbilitySource(subclassSources, ability) ??

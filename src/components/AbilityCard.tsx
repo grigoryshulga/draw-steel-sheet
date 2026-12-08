@@ -1,5 +1,5 @@
-import type { ReactNode } from "react";
-import { useRuleLanguage } from "../i18n/locale";
+import { memo, useMemo, type ReactNode } from "react";
+import { useRuleLanguage, type Locale } from "../i18n/locale";
 import { EnglishHeroAbility } from "./rules/EnglishHeroAbility";
 import { useAbilityOriginal } from "./abilityOriginal";
 import { CharacteristicGlyphText } from "./CharacteristicGlyph";
@@ -32,16 +32,17 @@ function AbilityContent({ ability, view, full, showCalculations = false, origina
 }
 
 /** Содержимое способности внутри карточки выбора: без второй оболочки и шапки. */
-export function AbilityCardContent({ ability, character, showName = false, showCalculations = false }: {
+export const AbilityCardContent = memo(function AbilityCardContent({ ability, character, showName = false, showCalculations = false }: {
   ability: Ability;
   character: Character;
   showName?: boolean;
   /** Показом формул управляет поп-ап; встроенные карточки показывают только итоги. */
   showCalculations?: boolean;
 }) {
-  const view = abilityCardView(ability, character);
-  const original = useAbilityOriginal(ability);
-  const { language } = useRuleLanguage(ability.originalId || ability.id, original?.originalDescription);
+  const view = useMemo(() => abilityCardView(ability, character), [ability, character]);
+  const { language: preferredLanguage } = useRuleLanguage(ability.originalId || ability.id, true);
+  const original = useAbilityOriginal(ability, false, preferredLanguage === "en");
+  const language: Locale = preferredLanguage === "en" && original?.originalDescription?.trim() ? "en" : "ru";
   const english = language === "en" ? original : undefined;
   return (
     <div className="ability-card-content" lang={language}>
@@ -50,7 +51,7 @@ export function AbilityCardContent({ ability, character, showName = false, showC
       <AbilityContent ability={ability} original={english} view={view} full showCalculations={showCalculations} />
     </div>
   );
-}
+});
 
 export interface AbilityCardProps {
   ability: Ability;
@@ -75,7 +76,7 @@ export interface AbilityCardProps {
   className?: string;
 }
 
-export function AbilityCard({
+export const AbilityCard = memo(function AbilityCard({
   ability,
   character,
   canonical = false,
@@ -93,9 +94,10 @@ export function AbilityCard({
 }: AbilityCardProps) {
   // Расчёты листа живут в `abilityCardView`: общая презентация получает
   // готовые значения и не знает, есть ли у читателя герой.
-  const view = abilityCardView(ability, character, origin);
-  const original = useAbilityOriginal(ability, canonical);
-  const { language } = useRuleLanguage(ability.originalId || ability.id, original?.originalDescription);
+  const view = useMemo(() => abilityCardView(ability, character, origin), [ability, character, origin]);
+  const { language: preferredLanguage } = useRuleLanguage(ability.originalId || ability.id, true);
+  const original = useAbilityOriginal(ability, canonical, preferredLanguage === "en");
+  const language: Locale = preferredLanguage === "en" && original?.originalDescription?.trim() ? "en" : "ru";
   const english = language === "en" ? original : undefined;
 
   return (
@@ -135,4 +137,4 @@ export function AbilityCard({
       </footer>}
     </AbilityCardFrame>
   );
-}
+});

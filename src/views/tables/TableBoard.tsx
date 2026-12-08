@@ -1,5 +1,5 @@
 import { useLocale } from "../../i18n/locale";
-import { useCallback, useEffect, useId, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import type { CSSProperties, DragEvent, ReactNode } from "react";
 import { Button } from "../../components/ui";
 import { CardDetailModal } from "../../components/CardDetailModal";
@@ -8,7 +8,7 @@ import { MarkdownPreview } from "../../components/MarkdownPreview";
 import { AVATAR_ACCEPT, AVATAR_MIME_TYPES, prepareWebp } from "../../lib/avatar";
 import { BOARD_BRUSH_MAX, BOARD_HEIGHT, BOARD_IMAGE_MAX, BOARD_STROKE_MAX, BOARD_VIEW, BOARD_WIDTH, EMPTY_BOARD, alignBoardItem, boardCenterY, boardScale, boundCounterPlacement, hasSceneDrag, zoomBoard, type BoardResizeEdge } from "../../lib/tables/board";
 import { tableRepository } from "../../lib/tables/repository";
-import type { BoardGrid, BoardMaterial, BoardPlacement, BoardPoint, BoardStroke, TableSnapshot } from "../../lib/tables/types";
+import type { BoardCounter, BoardGrid, BoardMaterial, BoardPlacement, BoardPoint, BoardStroke, TableSnapshot } from "../../lib/tables/types";
 import { useBoardView } from "../../state/useBoardView";
 import { BoardCounterForm, BoardCounterValue, BoardGridForm, boardCounterKey, boardCounterRef } from "./BoardControls";
 import { BoardDrawingLayer, useBoardDrawing } from "./BoardDrawing";
@@ -34,6 +34,188 @@ const counterPlacement = (index: number): BoardPlacement => ({
 const edges: BoardResizeEdge[] = ["n", "e", "s", "w", "nw", "ne", "sw", "se"];
 const noStrokes: BoardStroke[] = [];
 const gridSizes = [20, 40, 60, 80, 100, 120, 160];
+
+type BoardItemEntry = {
+  placement: BoardPlacement;
+  title: string;
+  reference: { id: string; sceneId?: string };
+  counter: boolean;
+  overlay: boolean;
+};
+
+const MemoBoardImage = memo(BoardImage);
+const MemoBoardDrawingLayer = memo(BoardDrawingLayer);
+const MemoBoardMemberCards = memo(BoardMemberCards);
+
+const BoardItemFrame = memo(function BoardItemFrame({
+  itemKey,
+  kind,
+  item,
+  draggedPlacement,
+  chosen,
+  editable,
+  blocked,
+  grid,
+  onSelect,
+  onOpen,
+  onPlace,
+  onRemove,
+  children,
+}: {
+  itemKey: string;
+  kind: BoardMaterial["kind"];
+  item: BoardItemEntry;
+  draggedPlacement?: BoardPlacement;
+  chosen: boolean;
+  editable: boolean;
+  blocked: boolean;
+  grid: BoardGrid;
+  onSelect: (key: string) => void;
+  onOpen: (id: string) => void;
+  onPlace: (next: { key: string; placement: BoardPlacement }) => Promise<void>;
+  onRemove: (key: string) => void;
+  children: ReactNode;
+}) {
+  const { t: tr } = useLocale();
+  const rawPlacement = draggedPlacement ?? item.placement;
+  const placement = item.overlay ? boundCounterPlacement(rawPlacement) : rawPlacement;
+  const select = () => { if (editable) onSelect(itemKey); };
+  const { locked, snap } = placement;
+  return <div className={`board-material board-material-${kind}${chosen ? " is-selected" : ""}${locked ? " is-locked" : ""}`}
+    data-board-move={editable ? itemKey : undefined} tabIndex={editable ? 0 : undefined} aria-label={item.title}
+    onFocusCapture={select} onPointerDown={event => {
+      select();
+      if (editable && !(event.target as Element).closest("button")) event.currentTarget.focus({ preventScroll: true });
+    }}
+    style={item.overlay ? {
+      "--counter-x": `${placement.x / BOARD_WIDTH * 100}%`,
+      "--counter-y": `${placement.y / BOARD_HEIGHT * 100}%`,
+      "--counter-width": `${placement.width / BOARD_WIDTH * 100}%`,
+      "--counter-height": `${placement.height / BOARD_HEIGHT * 100}%`,
+    } as CSSProperties : {
+      left: `${placement.x / BOARD_WIDTH * 100}%`, top: `${placement.y / BOARD_HEIGHT * 100}%`,
+      width: `${placement.width / BOARD_WIDTH * 100}%`, height: `${placement.height / BOARD_HEIGHT * 100}%`,
+    }}>
+    <div className="board-material-content">{children}</div>
+    {editable && <div className="board-material-tools">
+      {kind !== "counter" && <Button size="sm" icon="eye" iconOnly variant="ghost"
+        onClick={() => onOpen(item.reference.id)}>{kind === "image" ? tr("Открыть изображение", "Open image") : tr("Открыть текст", "Open text")}</Button>}
+      <button type="button" className="board-drag-handle" data-board-move={itemKey} disabled={blocked || locked}
+        aria-label={`${tr("Переместить", "Move")}: ${item.title}`} title={tr("Перетащите или используйте стрелки", "Drag or use the arrow keys")}><Icon name="move" size={16} /></button>
+      {!item.overlay && <Button size="sm" iconOnly icon="table" variant={snap ? "soft" : "ghost"} aria-pressed={snap} disabled={blocked || locked}
+        onClick={() => void onPlace({ key: itemKey, placement: alignBoardItem({ ...placement, snap: !snap }, grid) })}>{tr("Привязать к сетке", "Snap to grid")}</Button>}
+      <Button size="sm" iconOnly icon="lock" variant={locked ? "soft" : "ghost"} aria-pressed={!!locked} disabled={blocked}
+        onClick={() => void onPlace({ key: itemKey, placement: { ...rawPlacement, locked: !locked } })}>{tr("Закрепить на месте", "Lock in place")}</Button>
+      <Button size="sm" iconOnly icon="close" variant="ghost" disabled={blocked} onClick={() => onRemove(itemKey)}>{tr("Убрать с полотна", "Remove from board")}</Button>
+    </div>}
+    {editable && !locked && edges.map(edge => <button key={edge} type="button" disabled={blocked}
+      className={`board-resize-handle is-${edge}`} data-board-move={itemKey} data-board-resize={edge}
+      tabIndex={edge === "se" ? 0 : -1} aria-label={`${tr("Изменить размер", "Resize")}: ${item.title}`} />)}
+  </div>;
+});
+
+const BoardMaterialsLayer = memo(function BoardMaterialsLayer({
+  tableId,
+  materials,
+  items,
+  dragged,
+  active,
+  editable,
+  blocked,
+  grid,
+  onSelect,
+  onOpen,
+  onPlace,
+  onRemove,
+}: {
+  tableId: string;
+  materials: BoardMaterial[];
+  items: Map<string, BoardItemEntry>;
+  dragged: { key: string; placement: BoardPlacement } | null;
+  active: string;
+  editable: boolean;
+  blocked: boolean;
+  grid: BoardGrid;
+  onSelect: (key: string) => void;
+  onOpen: (id: string) => void;
+  onPlace: (next: { key: string; placement: BoardPlacement }) => Promise<void>;
+  onRemove: (key: string) => void;
+}) {
+  return <>
+    {materials.map(material => {
+      if (material.kind === "counter") return null;
+      const key = `material/${material.id}`;
+      const item = items.get(key)!;
+      return <BoardItemFrame key={key} itemKey={key} kind={material.kind} item={item}
+        draggedPlacement={dragged?.key === key ? dragged.placement : undefined}
+        chosen={active === key} editable={editable} blocked={blocked} grid={grid}
+        onSelect={onSelect} onOpen={onOpen} onPlace={onPlace} onRemove={onRemove}>
+        {material.kind === "image"
+          ? <MemoBoardImage tableId={tableId} assetId={material.assetId} label={material.title}
+            onOpen={editable ? undefined : () => onOpen(material.id)} />
+          : editable
+            ? <div className="board-material-text-preview">{material.text.slice(0, 1500)}</div>
+            : <Button className="board-material-open" variant="ghost" size="sm" onClick={() => onOpen(material.id)}>
+              {material.text.slice(0, 1500)}
+            </Button>}
+      </BoardItemFrame>;
+    })}
+  </>;
+});
+
+const BoardCounterLayer = memo(function BoardCounterLayer({
+  materials,
+  counters,
+  items,
+  dragged,
+  active,
+  editable,
+  blocked,
+  grid,
+  command,
+  onSelect,
+  onOpen,
+  onPlace,
+  onRemove,
+}: {
+  materials: BoardMaterial[];
+  counters: BoardCounter[];
+  items: Map<string, BoardItemEntry>;
+  dragged: { key: string; placement: BoardPlacement } | null;
+  active: string;
+  editable: boolean;
+  blocked: boolean;
+  grid: BoardGrid;
+  command: SendTableCommand;
+  onSelect: (key: string) => void;
+  onOpen: (id: string) => void;
+  onPlace: (next: { key: string; placement: BoardPlacement }) => Promise<void>;
+  onRemove: (key: string) => void;
+}) {
+  return <div className="board-counter-layer">
+    {materials.map(material => {
+      if (material.kind !== "counter") return null;
+      const key = `material/${material.id}`;
+      const item = items.get(key)!;
+      return <BoardItemFrame key={key} itemKey={key} kind="counter" item={item}
+        draggedPlacement={dragged?.key === key ? dragged.placement : undefined}
+        chosen={active === key} editable={editable} blocked={blocked} grid={grid}
+        onSelect={onSelect} onOpen={onOpen} onPlace={onPlace} onRemove={onRemove}>
+        <BoardCounterValue counter={{ ...material, name: material.title }} editable={editable} busy={blocked} command={command} />
+      </BoardItemFrame>;
+    })}
+    {counters.map(counter => {
+      const key = boardCounterKey(counter);
+      const item = items.get(key)!;
+      return <BoardItemFrame key={key} itemKey={key} kind="counter" item={item}
+        draggedPlacement={dragged?.key === key ? dragged.placement : undefined}
+        chosen={active === key} editable={editable} blocked={blocked} grid={grid}
+        onSelect={onSelect} onOpen={onOpen} onPlace={onPlace} onRemove={onRemove}>
+        <BoardCounterValue counter={counter} editable={editable} busy={blocked} command={command} />
+      </BoardItemFrame>;
+    })}
+  </div>;
+});
 
 export function TableBoard({ table, command, busy, needsRetry, openHero, sceneHud, draft = false }: {
   table: TableSnapshot;
@@ -84,30 +266,26 @@ export function TableBoard({ table, command, busy, needsRetry, openHero, sceneHu
 
   const startPlacement = (kind: BoardMaterial["kind"], point: BoardPoint = camera.position.current) =>
     alignBoardItem({ ...itemSettings[kind], x: point.x, y: point.y }, board.grid);
-  const items = new Map<string, { placement: BoardPlacement; title: string; reference: { id: string; sceneId?: string }; counter: boolean; overlay: boolean }>();
-  for (const material of board.materials) items.set(`material/${material.id}`, {
-    placement: { x: material.x, y: material.y, ...(material.settings ?? { ...itemSettings[material.kind], snap: false }) },
-    title: material.title, reference: { id: material.id }, counter: false, overlay: material.kind === "counter",
-  });
-  board.counters.forEach((counter, index) => items.set(boardCounterKey(counter), {
-    placement: counter.placement ?? counterPlacement(index),
-    title: counter.name, reference: boardCounterRef(counter), counter: true, overlay: true,
-  }));
-  const place = async ({ key, placement }: { key: string; placement: BoardPlacement }) => {
+  const items = useMemo(() => {
+    const map = new Map<string, BoardItemEntry>();
+    for (const material of board.materials) map.set(`material/${material.id}`, {
+      placement: { x: material.x, y: material.y, ...(material.settings ?? { ...itemSettings[material.kind], snap: false }) },
+      title: material.title, reference: { id: material.id }, counter: false, overlay: material.kind === "counter",
+    });
+    board.counters.forEach((counter, index) => map.set(boardCounterKey(counter), {
+      placement: counter.placement ?? counterPlacement(index),
+      title: counter.name, reference: boardCounterRef(counter), counter: true, overlay: true,
+    }));
+    return map;
+  }, [board.materials, board.counters]);
+  const place = useCallback(async ({ key, placement }: { key: string; placement: BoardPlacement }) => {
     const item = items.get(key);
     if (!editable || blocked || !item) return;
     const { x, y, ...settings } = placement;
     await (item.counter
       ? command("board-place-counter", { ...item.reference, placement })
       : command("board-move", { ...item.reference, x, y, settings }));
-  };
-  const remove = (key: string) => {
-    const item = items.get(key);
-    if (!editable || blocked || !item) return;
-    void command(item.counter ? "board-unpin-counter" : "board-remove", item.reference);
-    setActive("");
-    stage.current?.focus({ preventScroll: true });
-  };
+  }, [items, editable, blocked, command]);
 
   const gestures = useBoardGestures(camera, board.grid, fillViewport, artworkWidth,
     key => {
@@ -116,6 +294,13 @@ export function TableBoard({ table, command, busy, needsRetry, openHero, sceneHu
       return { placement: item.overlay ? boundCounterPlacement(item.placement) : item.placement, overlay: item.overlay };
     }, place);
   const stage = gestures.stage;
+  const remove = useCallback((key: string) => {
+    const item = items.get(key);
+    if (!editable || blocked || !item) return;
+    void command(item.counter ? "board-unpin-counter" : "board-remove", item.reference);
+    setActive("");
+    stage.current?.focus({ preventScroll: true });
+  }, [items, editable, blocked, command, stage]);
   const strokes = board.strokes ?? noStrokes;
   const drawing = useBoardDrawing({ strokes, sceneId: board.sceneId ?? null, editable, blocked, command, pointAt: gestures.at });
 
@@ -238,46 +423,6 @@ export function TableBoard({ table, command, busy, needsRetry, openHero, sceneHu
   };
   const restoreFill = canSwitchFit && !fillViewport && zoom === 1;
   const showRetry = upload && !board.materials.some(material => material.id === upload.id) && board.background !== upload.id;
-
-  const renderItem = (key: string, kind: BoardMaterial["kind"], children: ReactNode) => {
-    const item = items.get(key)!;
-    const rawPlacement = gestures.dragged?.key === key ? gestures.dragged.placement : item.placement;
-    const placement = item.overlay ? boundCounterPlacement(rawPlacement) : rawPlacement;
-    const chosen = active === key;
-    const select = () => { if (editable) setActive(key); };
-    const { locked, snap } = placement;
-    return <div key={key} className={`board-material board-material-${kind}${chosen ? " is-selected" : ""}${locked ? " is-locked" : ""}`}
-      data-board-move={editable ? key : undefined} tabIndex={editable ? 0 : undefined} aria-label={item.title}
-      onFocusCapture={select} onPointerDown={event => {
-        select();
-        if (editable && !(event.target as Element).closest("button")) event.currentTarget.focus({ preventScroll: true });
-      }}
-      style={item.overlay ? {
-        "--counter-x": `${placement.x / BOARD_WIDTH * 100}%`,
-        "--counter-y": `${placement.y / BOARD_HEIGHT * 100}%`,
-        "--counter-width": `${placement.width / BOARD_WIDTH * 100}%`,
-        "--counter-height": `${placement.height / BOARD_HEIGHT * 100}%`,
-      } as CSSProperties : {
-        left: `${placement.x / BOARD_WIDTH * 100}%`, top: `${placement.y / BOARD_HEIGHT * 100}%`,
-        width: `${placement.width / BOARD_WIDTH * 100}%`, height: `${placement.height / BOARD_HEIGHT * 100}%`,
-      }}>
-      <div className="board-material-content">{children}</div>
-      {editable && <div className="board-material-tools">
-        {kind !== "counter" && <Button size="sm" icon="eye" iconOnly variant="ghost"
-          onClick={() => setSelected(item.reference.id)}>{kind === "image" ? tr("Открыть изображение", "Open image") : tr("Открыть текст", "Open text")}</Button>}
-        <button type="button" className="board-drag-handle" data-board-move={key} disabled={blocked || locked}
-          aria-label={`${tr("Переместить", "Move")}: ${item.title}`} title={tr("Перетащите или используйте стрелки", "Drag or use the arrow keys")}><Icon name="move" size={16} /></button>
-        {!item.overlay && <Button size="sm" iconOnly icon="table" variant={snap ? "soft" : "ghost"} aria-pressed={snap} disabled={blocked || locked}
-          onClick={() => void place({ key, placement: alignBoardItem({ ...placement, snap: !snap }, board.grid) })}>{tr("Привязать к сетке", "Snap to grid")}</Button>}
-        <Button size="sm" iconOnly icon="lock" variant={locked ? "soft" : "ghost"} aria-pressed={!!locked} disabled={blocked}
-          onClick={() => void place({ key, placement: { ...rawPlacement, locked: !locked } })}>{tr("Закрепить на месте", "Lock in place")}</Button>
-        <Button size="sm" iconOnly icon="close" variant="ghost" disabled={blocked} onClick={() => remove(key)}>{tr("Убрать с полотна", "Remove from board")}</Button>
-      </div>}
-      {editable && !locked && edges.map(edge => <button key={edge} type="button" disabled={blocked}
-        className={`board-resize-handle is-${edge}`} data-board-move={key} data-board-resize={edge}
-        tabIndex={edge === "se" ? 0 : -1} aria-label={`${tr("Изменить размер", "Resize")}: ${item.title}`} />)}
-    </div>;
-  };
 
   const toggleTools = () => {
     if (toolsOpen) {
@@ -477,7 +622,7 @@ export function TableBoard({ table, command, busy, needsRetry, openHero, sceneHu
         onDrop={drop}
       >
         <div className="board-world" style={{ width: BOARD_WIDTH * scale, height: BOARD_HEIGHT * scale, transform: `translate(${translationX}px, ${translationY}px) scale(${zoom})` }}>
-          {board.background && <BoardImage key={board.background} tableId={table.id} assetId={board.background}
+          {board.background && <MemoBoardImage key={board.background} tableId={table.id} assetId={board.background}
             label="" background onAspectRatio={measureArtwork} />}
           {grid.enabled && <div className="board-grid" aria-hidden="true" style={{
             // Fill the viewport using the same coordinates as the artwork and materials.
@@ -492,26 +637,37 @@ export function TableBoard({ table, command, busy, needsRetry, openHero, sceneHu
               `linear-gradient(to ${direction}, ${grid.color ?? "var(--fg)"} ${grid.thickness ?? 1}px, transparent ${grid.thickness ?? 1}px)`
             ).join(","),
           }} />}
-          <BoardDrawingLayer strokes={strokes} preview={drawing.preview} />
-          {board.materials.filter(material => material.kind !== "counter").map(material => renderItem(`material/${material.id}`, material.kind,
-            material.kind === "image"
-                ? <BoardImage tableId={table.id} assetId={material.assetId} label={material.title}
-                  onOpen={editable ? undefined : () => setSelected(material.id)} />
-                : editable
-                  ? <div className="board-material-text-preview">{material.text.slice(0, 1500)}</div>
-                  : <Button className="board-material-open" variant="ghost" size="sm" onClick={() => setSelected(material.id)}>
-                    {material.text.slice(0, 1500)}
-                  </Button>,
-          ))}
+          <MemoBoardDrawingLayer strokes={strokes} preview={drawing.preview} />
+          <BoardMaterialsLayer
+            tableId={table.id}
+            materials={board.materials}
+            items={items}
+            dragged={gestures.dragged}
+            active={active}
+            editable={editable}
+            blocked={blocked}
+            grid={board.grid}
+            onSelect={setActive}
+            onOpen={setSelected}
+            onPlace={place}
+            onRemove={remove}
+          />
         </div>
-        <div className="board-counter-layer">
-          {board.materials.map(material => material.kind === "counter" && renderItem(`material/${material.id}`, "counter",
-            <BoardCounterValue counter={{ ...material, name: material.title }} editable={editable} busy={blocked} command={command} />,
-          ))}
-          {board.counters.map(counter => renderItem(boardCounterKey(counter), "counter",
-            <BoardCounterValue counter={counter} editable={editable} busy={blocked} command={command} />,
-          ))}
-        </div>
+        <BoardCounterLayer
+          materials={board.materials}
+          counters={board.counters}
+          items={items}
+          dragged={gestures.dragged}
+          active={active}
+          editable={editable}
+          blocked={blocked}
+          grid={board.grid}
+          command={command}
+          onSelect={setActive}
+          onOpen={setSelected}
+          onPlace={place}
+          onRemove={remove}
+        />
       </div>
       {sceneHud && (
         <div className={`table-live-hud${director ? " is-director" : ""}`}
@@ -519,7 +675,7 @@ export function TableBoard({ table, command, busy, needsRetry, openHero, sceneHu
           {sceneHud}
         </div>
       )}
-      {!draft && <BoardMemberCards table={table} command={command}
+      {!draft && <MemoBoardMemberCards table={table} command={command}
         busy={busy || needsRetry || table.archived} openHero={openHero} />}
     </div>
     {dialog === "counter" && editable && <BoardCounterForm board={board} table={table} draft={draft} busy={blocked}

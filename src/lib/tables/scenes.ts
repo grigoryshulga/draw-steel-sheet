@@ -1,4 +1,4 @@
-import { applyDamage } from "../rules";
+import { applyDamage } from "../damage-math";
 import type { SceneCombatant, TableScene } from "./types";
 import type { MonsterSeed } from "./monster-catalog";
 import { challengeCounter, montageLimits, setChallengeCounter } from "./challenges";

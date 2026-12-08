@@ -28,7 +28,7 @@ describe("portraits at the table", () => {
   });
 
   it("keeps the ancestry illustration as a fallback for the demo table", () => {
-    expect(renderSeat("demo-old-road")).toContain('src="/art/previews/ancestries/wode-elf.png"');
+    expect(renderSeat("demo-old-road")).toContain('src="/art/previews/ancestries/wode-elf.webp"');
     expect(renderSeat("table")).not.toContain("<img");
   });
 });

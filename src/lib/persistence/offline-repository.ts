@@ -21,8 +21,36 @@ export interface OfflineCharacterRepository extends CharacterRepository {
   retryLocalPersistence(): void;
   resolveConflict(recoveryId: string, choice: "keep-local" | "use-server"): Promise<Character | null>;
 }
-const clone = <T>(value: T): T => JSON.parse(JSON.stringify(value)) as T;
-const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
+const clone = <T>(value: T): T => structuredClone(value);
+function same(a: unknown, b: unknown): boolean {
+  if (Object.is(a, b)) return true;
+  if (typeof a !== "object" || typeof b !== "object" || a === null || b === null) return false;
+  if (Array.isArray(a)) {
+    if (!Array.isArray(b) || a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i++) {
+      if (!same(a[i], b[i])) return false;
+    }
+    return true;
+  }
+  if (Array.isArray(b)) return false;
+  const recordA = a as Record<string, unknown>;
+  const recordB = b as Record<string, unknown>;
+  const keysA = Object.keys(recordA);
+  let countA = 0;
+  for (let i = 0; i < keysA.length; i++) {
+    const key = keysA[i];
+    const valA = recordA[key];
+    if (valA === undefined) continue;
+    countA++;
+    if (!same(valA, recordB[key])) return false;
+  }
+  const keysB = Object.keys(recordB);
+  let countB = 0;
+  for (let i = 0; i < keysB.length; i++) {
+    if (recordB[keysB[i]] !== undefined) countB++;
+  }
+  return countA === countB;
+}
 const uniqueId = () => globalThis.crypto.randomUUID();
 const MAX_RESOLVED_CONFLICTS = 5;
 const summary = (doc: Character): CharacterSummary => ({ id: doc.id, name: doc.name,
@@ -67,15 +95,15 @@ export function createOfflineRepository({
     for (const [id,record] of memory) records.set(id,record);
     return [...records.values()].sort((a,b) => a.editedAt.localeCompare(b.editedAt) || a.id.localeCompare(b.id));
   }
-  function pendingFrom(records: CharacterRecovery[]) {
-    const parents = new Set(records.filter(r => r.parent).map(r => `${r.parent!.id}:${r.parent!.versionId}`));
+  function pending(records = recoveries()) {
+    const parents = new Set<string>();
+    for (const r of records) {
+      if (r.parent) parents.add(`${r.parent.id}:${r.parent.versionId}`);
+    }
     return records.filter(r => r.state === "pending" && !parents.has(`${r.id}:${r.versionId}`));
   }
-  function pending() {
-    return pendingFrom(recoveries());
-  }
   function getState(): CharacterPersistenceState {
-    const records = recoveries(), dirty = pendingFrom(records);
+    const records = recoveries(), dirty = pending(records);
     const conflicts = dirty.filter(r => r.conflict);
     const liveIds = new Set(dirty.map(record => record.id));
     return { status: conflicts.length ? "conflict" : dirty.length && (status === "saved" || status === "idle") ? "pending" : status,
@@ -83,9 +111,13 @@ export function createOfflineRepository({
       recoveries: clone(records.map(record => record.state === "pending" && !liveIds.has(record.id)
         ? { ...record,state: "resolved" as const } : record)), localError, error };
   }
-  function emit() { const state = getState(); for (const listener of listeners) listener(state); }
-  function put(record: CharacterRecovery) {
-    const copy = clone(record);
+  function emit() {
+    if (listeners.size === 0) return;
+    const state = getState();
+    for (const listener of listeners) listener(state);
+  }
+  function put(record: CharacterRecovery, alreadyCloned = false) {
+    const copy = alreadyCloned ? record : clone(record);
     memory.set(copy.id,copy);
     local(() => store.putRecovery(copy), undefined);
   }
@@ -116,7 +148,7 @@ export function createOfflineRepository({
   function pruneResolvedConflicts() {
     const all = recoveries();
     const byId = new Map(all.map(r => [r.id, r]));
-    const liveIds = new Set(pendingFrom(all).map(r => r.id));
+    const liveIds = new Set(pending(all).map(r => r.id));
     const parentIds = new Set(all.filter(r => r.parent).map(r => r.parent!.id));
     const resolvedLeaves = all
       .filter(r => r.conflict && !liveIds.has(r.id) && !parentIds.has(r.id))
@@ -135,9 +167,11 @@ export function createOfflineRepository({
       }
     }
   }
-  function remember(doc: Character) {
-    snapshots.set(doc.id,clone(doc));
-    local(() => store.putSnapshot(doc), undefined);
+  function remember(doc: Character): Character {
+    const copy = clone(doc);
+    snapshots.set(doc.id,copy);
+    local(() => store.putSnapshot(copy), undefined);
+    return copy;
   }
   function cached(id: string) {
     return snapshots.get(id) ?? local(() => store.snapshots(), []).find(doc => doc.id === id);
@@ -156,24 +190,35 @@ export function createOfflineRepository({
   function stageCharacter(document: Character, options?: CharacterSaveOptions) {
     const own = memory.get(active.get(document.id) ?? "");
     if (own?.state === "pending" && same(own.document,document) && !options) return;
+    const hadOwnPending = own?.state === "pending";
+    const prevStatus = status;
+    const prevError = error;
+    const prevLocalError = localError;
+    const prevName = own?.document.name;
+    const prevExpectedUpdatedAt = own?.expectedUpdatedAt;
     // Inherit only the version actually shown to this editor. A different tab
     // may have staged an unrelated branch since this editor loaded its hero.
     const inherited = own ? undefined : sources.get(document.id);
     const base = bases.has(document.id) ? bases.get(document.id)! : null;
+    const conflict = own?.state === "pending" ? own.conflict : inherited?.conflict;
     const record: CharacterRecovery = {
       id: own?.id ?? uniqueId(), versionId: uniqueId(),
-      ...(own?.parent ? { parent: own.parent } : !own && inherited ?
+      ...(own?.parent ? { parent: { ...own.parent } } : !own && inherited ?
         { parent: { id: inherited.id, versionId: inherited.versionId } } : {}),
       document: clone(document), base: own?.state === "pending" ? own.base : inherited?.base ?? base,
       expectedUpdatedAt: options ? options.expectedUpdatedAt : own?.state === "pending" ? own.expectedUpdatedAt :
         inherited?.expectedUpdatedAt ?? base?.updatedAt ?? null,
       editedAt: new Date().toISOString(), state: "pending",
-      ...((own?.state === "pending" ? own.conflict : inherited?.conflict) ?
-        { conflict: clone((own?.state === "pending" ? own.conflict : inherited?.conflict)!) } : {}),
+      ...(conflict ? { conflict: clone(conflict) } : {}),
     };
     active.set(document.id,record.id);
-    put(record);
-    status = "pending"; error = ""; emit();
+    put(record, true);
+    status = "pending"; error = "";
+    if (!hadOwnPending || Boolean(own?.conflict) || prevStatus !== "pending" || prevError !== "" ||
+        localError !== prevLocalError || prevName !== record.document.name ||
+        prevExpectedUpdatedAt !== record.expectedUpdatedAt) {
+      emit();
+    }
   }
   function adopt(input: CharacterRecovery): CharacterRecovery {
     if (memory.has(input.id)) return input;
@@ -184,7 +229,7 @@ export function createOfflineRepository({
     // even to record an acknowledgement: that writer might still be editing it.
     const record = { ...clone(input),id: uniqueId(),versionId: uniqueId(),
       parent: { id: input.id,versionId: input.versionId } };
-    put(record);
+    put(record, true);
     adoptions.set(key,record.id);
     if (!active.has(input.document.id)) active.set(input.document.id,record.id);
     return record;
@@ -204,13 +249,13 @@ export function createOfflineRepository({
       try {
         requireOnline();
         const saved = await remote.saveCharacter(record.document,{ expectedUpdatedAt: record.expectedUpdatedAt });
-        remember(saved); bases.set(saved.id,saved); sources.delete(saved.id);
+        const savedCopy = remember(saved); bases.set(saved.id,savedCopy); sources.delete(saved.id);
         const current = recoveries().find(r => r.id === record.id) ?? record;
         if (current.versionId === record.versionId) {
           pruneResolvedRecovery(current);
         } else {
           // A later edit is durable already; rebase it only over our own ack.
-          put({ ...current, base: saved, expectedUpdatedAt: saved.updatedAt });
+          put({ ...current, base: savedCopy, expectedUpdatedAt: saved.updatedAt });
         }
         status = "saved"; emit();
         return saved;
@@ -242,6 +287,7 @@ export function createOfflineRepository({
     subscribe(listener) { listeners.add(listener); listener(getState()); return () => { listeners.delete(listener); }; },
     isPending: id => pending().some(r => r.document.id === id),
     async listCharacters() {
+      let dirty: CharacterRecovery[] | undefined;
       try {
         requireOnline();
         index = await remote.listCharacters();
@@ -254,10 +300,11 @@ export function createOfflineRepository({
           if (!index.some(item => item.id === doc.id)) index.push(summary(doc));
         }
         status = "offline";
-        if (!index.length && !pending().length) { emit(); throw failure; }
+        dirty = pending();
+        if (!index.length && !dirty.length) { emit(); throw failure; }
       }
       const result = new Map(index.map(item => [item.id,item]));
-      for (const record of pending()) result.set(record.document.id,summary(record.document));
+      for (const record of dirty ?? pending()) result.set(record.document.id,summary(record.document));
       emit();
       return [...result.values()].sort((a,b) => b.updatedAt.localeCompare(a.updatedAt));
     },
@@ -270,7 +317,7 @@ export function createOfflineRepository({
       try {
         requireOnline();
         const doc = await remote.loadCharacter(id);
-        remember(doc); bases.set(id,doc); sources.delete(id); status = "saved"; error = ""; emit();
+        const copy = remember(doc); bases.set(id,copy); sources.delete(id); status = "saved"; error = ""; emit();
         return doc;
       } catch (failure) {
         if (!isStorageUnavailable(failure)) throw failure;
@@ -306,8 +353,8 @@ export function createOfflineRepository({
             if (!(failure instanceof CharacterStorageError) || failure.status !== 404) throw failure;
             server = null;
           }
-          if (server) remember(server);
-          else {
+          const serverCopy = server ? remember(server) : null;
+          if (!server) {
             snapshots.delete(record.document.id);
             local(() => store.removeSnapshot(record.document.id),undefined);
           }
@@ -315,7 +362,7 @@ export function createOfflineRepository({
           // Keep the original pair downloadable even after the choice, but strip `base`.
           put({ ...record, base: null, state: "resolved", resolution: choice });
           pruneResolvedConflicts();
-          bases.set(record.document.id,server); sources.delete(record.document.id);
+          bases.set(record.document.id,serverCopy); sources.delete(record.document.id);
           active.delete(record.document.id);
           status = "saved"; error = ""; emit(); return server;
         }
@@ -324,10 +371,10 @@ export function createOfflineRepository({
             expectedUpdatedAt: record.conflict!.server?.updatedAt ?? null,
           });
           // Do not rewrite the conflict pair with the resolution's new timestamp.
-          remember(saved);
+          const savedCopy = remember(saved);
           put({ ...record, base: null, state: "resolved", resolution: choice });
           pruneResolvedConflicts();
-          bases.set(saved.id,saved); sources.delete(saved.id); active.delete(saved.id);
+          bases.set(saved.id,savedCopy); sources.delete(saved.id); active.delete(saved.id);
           status = "saved"; error = ""; emit(); return saved;
         } catch (failure) {
           if (failure instanceof CharacterConflictError) {

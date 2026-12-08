@@ -3,10 +3,9 @@ const CACHE = "draw-steel-app-v3";
 const cacheable = url =>
   url.origin === self.location.origin &&
   !url.pathname.startsWith("/api/") &&
-  /\.(?:js|css|woff2|json|png|svg|webp)$/.test(url.pathname);
+  /\.(?:js|css|woff2|json|png|svg|webp|avif)$/.test(url.pathname);
 const isHashedAsset = url =>
   /\/assets\/[^/]+-[A-Za-z0-9_-]{6,}\.[a-z0-9]+$/i.test(url.pathname);
-
 self.addEventListener("install", event => {
   event.waitUntil(
     caches
@@ -15,7 +14,6 @@ self.addEventListener("install", event => {
       .then(() => self.skipWaiting()),
   );
 });
-
 self.addEventListener("activate", event => {
   event.waitUntil(
     caches
@@ -24,7 +22,6 @@ self.addEventListener("activate", event => {
       .then(() => self.clients.claim()),
   );
 });
-
 self.addEventListener("message", event => {
   if (event.data?.type !== "CACHE_ASSETS" || !Array.isArray(event.data.urls)) return;
   event.waitUntil(
