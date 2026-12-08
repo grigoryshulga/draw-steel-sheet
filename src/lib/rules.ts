@@ -1,7 +1,8 @@
 import { type Tier } from "./rule-display";
 export { CHARACTERISTICS, characteristicShort, TIER_ROLL_RANGES, type Tier } from "./rule-display";
+import { clamp } from "./damage-math";
+export { clamp, applyDamage, type ApplyDamageResult } from "./damage-math";
 import {
-  CHARACTERISTIC_KEYS,
   type Character,
   type CharacteristicKey,
   type DerivedStats,
@@ -31,10 +32,6 @@ const RUS_CHAR_MAP: Record<string, string> = {
   П: "P",
 };
 
-export function clamp(value: number, min: number, max: number): number {
-  return Math.min(max, Math.max(min, value));
-}
-
 /** Производные значения листа. */
 export function deriveStats(character: Character): DerivedStats {
   const max = Math.max(0, character.stamina.max);
@@ -42,16 +39,21 @@ export function deriveStats(character: Character): DerivedStats {
   // выбранных фич добавляются поверх сохранённых значений листа.
   const characteristics = effectiveCharacteristics(character);
   const highest = Math.max(
-    ...CHARACTERISTIC_KEYS.map((key) => characteristics[key]),
+    characteristics.might,
+    characteristics.agility,
+    characteristics.reason,
+    characteristics.intuition,
+    characteristics.presence,
   );
   // Потенциал считается от высочайшей характеристики героя.
   const potencyValue = highest;
-  const tierThresholds = Object.fromEntries(
-    CHARACTERISTIC_KEYS.map((key) => {
-      const bonus = characteristics[key];
-      return [key, { t2: 12 - bonus, t3: 17 - bonus }];
-    }),
-  ) as DerivedStats["tierThresholds"];
+  const tierThresholds: DerivedStats["tierThresholds"] = {
+    might: { t2: 12 - characteristics.might, t3: 17 - characteristics.might },
+    agility: { t2: 12 - characteristics.agility, t3: 17 - characteristics.agility },
+    reason: { t2: 12 - characteristics.reason, t3: 17 - characteristics.reason },
+    intuition: { t2: 12 - characteristics.intuition, t3: 17 - characteristics.intuition },
+    presence: { t2: 12 - characteristics.presence, t3: 17 - characteristics.presence },
+  };
 
   return {
     recoveryValue: Math.floor(max / 3),
@@ -188,67 +190,96 @@ export function evaluateDamage(
   }
 
   // Варианты формулы («М или Л») — берём самый выгодный: от высшей из характеристик.
-  let best: EvaluatedDamage | null = null;
-  // Подставляем эффективные характеристики: бонус фичи попадает в урон.
-  const characteristics = effectiveCharacteristics(character);
+  // Подставляем эффективные характеристики лениво: формулы без букв не трогают движок.
+  let characteristics: Record<CharacteristicKey, number> | undefined;
+  const getCharacteristics = () =>
+    (characteristics ??= effectiveCharacteristics(character));
+
+  let bestFlat = -Infinity;
+  let bestVariant: string | null = null;
+  let bestTokens: RegExpMatchArray | null = null;
+  let fallbackNoTokens: EvaluatedDamage | null = null;
 
   for (const variant of expandDamageAlternatives(normalizeFormula(trimmed))) {
-    const normalized = normalizeFormula(variant);
-    const tokens = normalized.match(/[+-]?\s*(?:\d+d\d+|\d+|[MARIP])/gi);
+    const tokens = variant.match(/[+-]?\s*(?:\d+d\d+|\d+|[MARIP])/gi);
     if (!tokens) {
-      best ??= { values: [0], dice: [], display: "0", breakdown: variant };
+      if (!bestTokens && !fallbackNoTokens) {
+        fallbackNoTokens = { values: [0], dice: [], display: "0", breakdown: variant };
+        bestFlat = 0;
+      }
       continue;
     }
 
     let flat = 0;
-    const dice: string[] = [];
-    const substituted: string[] = [];
-    const terms: CalculationTerm[] = [];
-    let hasCharacteristic = false;
-
     for (const token of tokens) {
       const sign = token.trim().startsWith("-") ? -1 : 1;
       const body = token.replace(/^[+-]/, "").trim();
-      if (/^\d+d\d+$/i.test(body)) {
-        const die = sign < 0 ? `−${body}` : body;
-        dice.push(die);
-        substituted.push(die);
-        terms.push({ label: "Кубики урона", value: die });
-        continue;
-      }
+      if (/^\d+d\d+$/i.test(body)) continue;
       if (/^\d+$/.test(body)) {
-        const number = sign * Number(body);
-        flat += number;
-        substituted.push(String(number));
-        const constant = terms.find((term) => term.kind === "base");
-        if (constant && typeof constant.value === "number") constant.value += number;
-        else terms.push({ kind: "base", label: "Базовый урон", value: number });
+        flat += sign * Number(body);
         continue;
       }
-      const value = characteristicValue(body, characteristics);
-      const key = CHARACTERISTIC_BY_SHORT[body.toUpperCase()];
-      if (key) terms.push(...characteristicTerms(character, key, sign));
-      hasCharacteristic = true;
-      flat += sign * value;
-      substituted.push(String(sign * value));
+      flat += sign * characteristicValue(body, getCharacteristics());
     }
 
-    const flatPart =
-      flat === 0 ? "" : ` ${flat > 0 ? "+" : "−"} ${Math.abs(flat)}`;
-    const display = dice.length ? `${dice.join(" + ")}${flatPart}` : String(flat);
-    const candidate: EvaluatedDamage = {
-      values: [flat],
-      dice,
-      display,
-      breakdown: hasCharacteristic
-        ? substituted.join(" + ").replace(/\+ -/g, "− ")
-        : variant,
-      calculations: [{ label: "Урон", formula: trimmed, total: display, terms }],
-    };
-    if (!best || candidate.values[0] > best.values[0]) best = candidate;
+    if (flat > bestFlat) {
+      bestFlat = flat;
+      bestVariant = variant;
+      bestTokens = tokens;
+      fallbackNoTokens = null;
+    }
   }
 
-  return best ?? { values: [], dice: [], display: "", breakdown: "" };
+  if (fallbackNoTokens) return fallbackNoTokens;
+  if (!bestTokens || bestVariant === null) {
+    return { values: [], dice: [], display: "", breakdown: "" };
+  }
+
+  let flat = 0;
+  const dice: string[] = [];
+  const substituted: string[] = [];
+  const terms: CalculationTerm[] = [];
+  let hasCharacteristic = false;
+
+  for (const token of bestTokens) {
+    const sign = token.trim().startsWith("-") ? -1 : 1;
+    const body = token.replace(/^[+-]/, "").trim();
+    if (/^\d+d\d+$/i.test(body)) {
+      const die = sign < 0 ? `−${body}` : body;
+      dice.push(die);
+      substituted.push(die);
+      terms.push({ label: "Кубики урона", value: die });
+      continue;
+    }
+    if (/^\d+$/.test(body)) {
+      const number = sign * Number(body);
+      flat += number;
+      substituted.push(String(number));
+      const constant = terms.find((term) => term.kind === "base");
+      if (constant && typeof constant.value === "number") constant.value += number;
+      else terms.push({ kind: "base", label: "Базовый урон", value: number });
+      continue;
+    }
+    const value = characteristicValue(body, getCharacteristics());
+    const key = CHARACTERISTIC_BY_SHORT[body.toUpperCase()];
+    if (key) terms.push(...characteristicTerms(character, key, sign));
+    hasCharacteristic = true;
+    flat += sign * value;
+    substituted.push(String(sign * value));
+  }
+
+  const flatPart =
+    flat === 0 ? "" : ` ${flat > 0 ? "+" : "−"} ${Math.abs(flat)}`;
+  const display = dice.length ? `${dice.join(" + ")}${flatPart}` : String(flat);
+  return {
+    values: [flat],
+    dice,
+    display,
+    breakdown: hasCharacteristic
+      ? substituted.join(" + ").replace(/\+ -/g, "− ")
+      : bestVariant,
+    calculations: [{ label: "Урон", formula: trimmed, total: display, terms }],
+  };
 }
 
 /**
@@ -297,66 +328,47 @@ export function surgeDamage(character: Character): number {
   const characteristics = effectiveCharacteristics(character);
   return Math.max(
     0,
-    ...CHARACTERISTIC_KEYS.map((key) => characteristics[key]),
+    characteristics.might,
+    characteristics.agility,
+    characteristics.reason,
+    characteristics.intuition,
+    characteristics.presence,
   );
 }
 
-/** Shared by the sheet, catalog and roll results so displayed damage stays consistent. */
-export function evaluateAbilityDamage(
+function evaluateSingleAbilityDamage(
   ability: Ability,
   tier: number,
   character: Character,
-  surges = 0,
-  includeEnglish = false,
+  surges: number,
+  includeEnglish: boolean,
+  formula: string,
+  base: EvaluatedDamage,
 ): EvaluatedDamage {
-  if (
-    !ability.weaponMode &&
-    ability.keywords.includes("Ближний") &&
-    ability.keywords.includes("Дальний") &&
-    character.automation?.enabled
-  ) {
-    const melee = evaluateAbilityDamage(
-      { ...ability, weaponMode: "melee" },
-      tier,
-      character,
-      surges,
-      includeEnglish,
-    );
-    const ranged = evaluateAbilityDamage(
-      { ...ability, weaponMode: "ranged" },
-      tier,
-      character,
-      surges,
-      includeEnglish,
-    );
-    const calculations = [
-      ...(melee.calculations ?? []).map((calculation) => ({ ...calculation, label: "Ближний бой" })),
-      ...(ranged.calculations ?? []).map((calculation) => ({ ...calculation, label: "Дальний бой" })),
-    ];
-    if (melee.display === ranged.display) return { ...melee, calculations };
-    return {
-      values: [...melee.values, ...ranged.values],
-      dice: [...melee.dice, ...ranged.dice],
-      display: `${melee.display} (бл.) · ${ranged.display} (дал.)`,
-      ...(includeEnglish ? { englishDisplay: `${melee.display} (melee) · ${ranged.display} (ranged)` } : {}),
-      breakdown: `Ближний: ${melee.breakdown}; дальний: ${ranged.breakdown}`,
-      calculations,
-    };
-  }
-  const formula = ability.tiers[tier - 1]?.damage ?? "";
-  const base = evaluateDamage(formula, character);
   // No formula means no damage tier: bonuses must not invent damage there.
   if (!formula.trim()) return base;
   const kit = abilityKitDamageContributions(ability, character, tier, includeEnglish);
   const embedded = kit.find((source) => source.includedInFormula);
   const features = featureAbilityDamageContributions(ability, character);
   const manual = character.damageModifier ?? 0;
-  const surge = surgeDamageTotal(character, surges);
+  const spentSurges = clamp(surges, 0, 3);
+  const perSurge = spentSurges > 0 ? surgeDamage(character) : 0;
+  const surge = perSurge * spentSurges;
   const sources = [
     ...kit,
     ...features,
     ...(manual ? [{ sourceName: "Общий модификатор урона", value: manual }] : []),
-    ...(surge ? [{ sourceName: `Всплески: ${clamp(surges, 0, 3)} × ${surgeDamage(character)}`, value: surge, ...(includeEnglish ? { englishName: `Surges: ${clamp(surges, 0, 3)} × ${surgeDamage(character)}` } : {}) }] : []),
+    ...(surge
+      ? [
+          {
+            sourceName: `Всплески: ${spentSurges} × ${perSurge}`,
+            value: surge,
+            ...(includeEnglish
+              ? { englishName: `Surges: ${spentSurges} × ${perSurge}` }
+              : {}),
+          },
+        ]
+      : []),
   ];
   if (!sources.length) return base;
   const bonus = sources.reduce((total, source) => total + source.value, 0);
@@ -396,30 +408,69 @@ export function evaluateAbilityDamage(
   };
 }
 
+/** Shared by the sheet, catalog and roll results so displayed damage stays consistent. */
+export function evaluateAbilityDamage(
+  ability: Ability,
+  tier: number,
+  character: Character,
+  surges = 0,
+  includeEnglish = false,
+): EvaluatedDamage {
+  const formula = ability.tiers[tier - 1]?.damage ?? "";
+  const base = evaluateDamage(formula, character);
+  if (
+    !ability.weaponMode &&
+    ability.keywords.includes("Ближний") &&
+    ability.keywords.includes("Дальний") &&
+    character.automation?.enabled
+  ) {
+    const melee = evaluateSingleAbilityDamage(
+      { ...ability, weaponMode: "melee" },
+      tier,
+      character,
+      surges,
+      includeEnglish,
+      formula,
+      base,
+    );
+    const ranged = evaluateSingleAbilityDamage(
+      { ...ability, weaponMode: "ranged" },
+      tier,
+      character,
+      surges,
+      includeEnglish,
+      formula,
+      base,
+    );
+    const calculations = [
+      ...(melee.calculations ?? []).map((calculation) => ({ ...calculation, label: "Ближний бой" })),
+      ...(ranged.calculations ?? []).map((calculation) => ({ ...calculation, label: "Дальний бой" })),
+    ];
+    if (melee.display === ranged.display) return { ...melee, calculations };
+    return {
+      values: [...melee.values, ...ranged.values],
+      dice: [...melee.dice, ...ranged.dice],
+      display: `${melee.display} (бл.) · ${ranged.display} (дал.)`,
+      ...(includeEnglish ? { englishDisplay: `${melee.display} (melee) · ${ranged.display} (ranged)` } : {}),
+      breakdown: `Ближний: ${melee.breakdown}; дальний: ${ranged.breakdown}`,
+      calculations,
+    };
+  }
+  return evaluateSingleAbilityDamage(
+    ability,
+    tier,
+    character,
+    surges,
+    includeEnglish,
+    formula,
+    base,
+  );
+}
+
 /** Всплески: до 3 на урон, 2 всплеска — +1 к потенциалу. */
 export function surgeDamageTotal(character: Character, surges: number): number {
-  return surgeDamage(character) * clamp(surges, 0, 3);
-}
-
-export interface ApplyDamageResult {
-  stamina: number;
-  temp: number;
-  absorbed: number;
-}
-
-/** Входящий урон сначала съедает временную выносливость. */
-export function applyDamage(
-  stamina: number,
-  temp: number,
-  amount: number,
-): ApplyDamageResult {
-  const damage = Math.max(0, Math.floor(amount));
-  const absorbed = Math.min(Math.max(0, temp), damage);
-  return {
-    temp: Math.max(0, temp) - absorbed,
-    stamina: stamina - (damage - absorbed),
-    absorbed,
-  };
+  const spent = clamp(surges, 0, 3);
+  return spent > 0 ? surgeDamage(character) * spent : 0;
 }
 
 export interface VitalStatus {

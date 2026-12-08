@@ -1,13 +1,13 @@
 import { Icon } from "../Icons";
 import { remarkDirectorView, type DirectorView } from "../../lib/remark-director-view";
-import Markdown from "react-markdown";
+import Markdown, { type Components } from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { expandCreatureTree, type PrintedCreatureTree } from "../../rules/creature-tree";
 import type { PluggableList, Processor } from "unified";
 import { useLocalizedData } from "../../i18n/use-localized-data";
 import { loadEnglishReference, loadGlossaryDefinitions } from "../../rules/consumer-english-reference";
 import { plainSummary } from "../../lib/library-utils";
-import { useState, memo, Children, isValidElement, type ReactNode } from "react";
+import { useState, useMemo, memo, Children, isValidElement, type ReactNode } from "react";
 import { catalogEntryLink } from "../../lib/library-utils";
 import { CATALOG_LINK_BY_HEADING, GLOSSARY_TOOLTIP_BY_ID } from "../../rules/consumer-reading";
 import { headingId } from "../../lib/codex";
@@ -91,6 +91,47 @@ function remarkPrintedCreature(this: Processor, tree: PrintedCreatureTree, omitF
   };
 }
 
+const DEFAULT_RU_PLUGINS: PluggableList = [
+  remarkGfm,
+  remarkDirectorBlocks,
+  remarkAbilityBlocks,
+  remarkRuleFields,
+  remarkRuleLinks,
+];
+
+const DIRECTOR_RU_PLUGINS: PluggableList = [
+  remarkGfm,
+  remarkDirectorBlocks,
+  remarkDirectorAbilities,
+  remarkRuleFields,
+  remarkRuleLinks,
+];
+
+const renderSection: Components["section"] = ({ node, children, ...props }) =>
+  directorAbilityElement(node, children) ?? (
+    <section {...props}>{children}</section>
+  );
+
+const renderH5: Components["h5"] = ({ children }) => {
+  const Heading = headingTag(4);
+  return <Heading id={headingId(plain(children))}>{children}</Heading>;
+};
+
+const renderH6: Components["h6"] = ({ children }) => {
+  const Heading = headingTag(4);
+  return <Heading id={headingId(plain(children))}>{children}</Heading>;
+};
+
+/* Горизонтальные линии из источника (`---`, `***`, `___`) — типографский
+   мусор: разделы уже отделены заголовками и отступами. */
+const renderHr: Components["hr"] = () => null;
+
+const renderTable: Components["table"] = ({ children }) => (
+  <div className="rule-table">
+    <table>{children}</table>
+  </div>
+);
+
 /**
  * Единый низкоуровневый рендер правилского Markdown.
  *
@@ -117,122 +158,188 @@ export const RuleMarkdown = memo(function RuleMarkdown({
     typeof abilityCardRemainder === "object"
       ? abilityCardRemainder
       : undefined;
-  const reference = useLocalizedData(sourceLocale === "en" && text.includes("scc.v1:") ? "en" : "ru", loadEnglishReference);
-  const englishPlugins: PluggableList = [
-    remarkGfm, remarkDirectorBlocks, remarkEnglishEmbeddedAbilities,
-    [remarkDirectorAbilities, { language: "en" }], [remarkDirectorView, { mode: directorMode }],
-    [remarkRuleLinks, { english: true, targets: reference?.links }],
-  ];
-  const plugins: PluggableList = printedCreature ? [
-    remarkGfm, [remarkPrintedCreature, printedCreature, omitFirstHeading],
-    [remarkDirectorView, { mode: directorMode }],
-    ...(sourceLocale === "en" ? [] : [remarkRuleFields]),
-    [remarkRuleLinks, { english: sourceLocale === "en", targets: reference?.links }],
-  ] : sourceLocale === "en" ? englishPlugins : abilityCardRemainder
-    ? [
+  const hasRemainder = Boolean(abilityCardRemainder);
+  const useDirectorAbilities = Boolean(
+    articleId?.startsWith("monsters.") || sharedAbilityCards,
+  );
+  const reference = useLocalizedData(
+    sourceLocale === "en" && text.includes("scc.v1:") ? "en" : "ru",
+    loadEnglishReference,
+  );
+  const referenceLinks = reference?.links;
+
+  const plugins = useMemo<PluggableList>(() => {
+    if (printedCreature) {
+      const list: PluggableList = [
+        remarkGfm,
+        [remarkPrintedCreature, printedCreature, omitFirstHeading],
+      ];
+      if (directorMode) list.push([remarkDirectorView, { mode: directorMode }]);
+      if (sourceLocale !== "en") list.push(remarkRuleFields);
+      list.push([
+        remarkRuleLinks,
+        { english: sourceLocale === "en", targets: referenceLinks },
+      ]);
+      return list;
+    }
+    if (sourceLocale === "en") {
+      const list: PluggableList = [
+        remarkGfm,
+        remarkDirectorBlocks,
+        remarkEnglishEmbeddedAbilities,
+        [remarkDirectorAbilities, { language: "en" }],
+      ];
+      if (directorMode) list.push([remarkDirectorView, { mode: directorMode }]);
+      list.push([
+        remarkRuleLinks,
+        { english: true, targets: referenceLinks },
+      ]);
+      return list;
+    }
+    if (hasRemainder) {
+      return [
         remarkGfm,
         [remarkAbilityCardRemainder, remainder],
         remarkRuleFields,
         remarkRuleLinks,
-      ]
-    : [remarkGfm, remarkDirectorBlocks, articleId?.startsWith('monsters.') || sharedAbilityCards ? remarkDirectorAbilities : remarkAbilityBlocks, [remarkDirectorView, { mode: directorMode }], remarkRuleFields, remarkRuleLinks];
+      ];
+    }
+    if (!directorMode) {
+      return useDirectorAbilities ? DIRECTOR_RU_PLUGINS : DEFAULT_RU_PLUGINS;
+    }
+    return [
+      remarkGfm,
+      remarkDirectorBlocks,
+      useDirectorAbilities ? remarkDirectorAbilities : remarkAbilityBlocks,
+      [remarkDirectorView, { mode: directorMode }],
+      remarkRuleFields,
+      remarkRuleLinks,
+    ];
+  }, [
+    printedCreature,
+    omitFirstHeading,
+    sourceLocale,
+    directorMode,
+    referenceLinks,
+    hasRemainder,
+    remainder,
+    useDirectorAbilities,
+  ]);
+
+  const components = useMemo<Components>(
+    () => ({
+      section: renderSection,
+      div: ({ node, children, ...props }) =>
+        node?.properties["data-director-stats"] ? (
+          <DirectorStatBlock
+            language={sourceLocale}
+            heading={directorHeading}
+            headingActions={directorHeadingActions}
+          >
+            {children}
+          </DirectorStatBlock>
+        ) : (
+          directorAbilityElement(node, children) ?? (
+            <div {...props}>{children}</div>
+          )
+        ),
+      h1: ({ children }) => {
+        const Heading = headingTag(2 + headingOffset);
+        return <Heading id={headingId(plain(children))}>{children}</Heading>;
+      },
+      h2: ({ children }) => {
+        const Heading = headingTag(2 + headingOffset);
+        return <Heading id={headingId(plain(children))}>{children}</Heading>;
+      },
+      h3: ({ children }) => {
+        const Heading = headingTag(3 + headingOffset);
+        return <Heading id={headingId(plain(children))}>{children}</Heading>;
+      },
+      h4: ({ children }) => {
+        const id = headingId(plain(children));
+        const Heading = headingTag(3 + headingOffset);
+        const entry = articleId
+          ? CATALOG_LINK_BY_HEADING.get(`${articleId}:${id}`)
+          : undefined;
+        return (
+          <>
+            <Heading id={id}>{children}</Heading>
+            {entry && (
+              <a
+                className="rule-catalog-link"
+                href={catalogEntryLink(entry)}
+              >
+                {sourceLocale === "en"
+                  ? "Catalog card · Add to hero"
+                  : "Карточка в каталоге · Добавить герою"}{" "}
+                <Icon name="arrow-right" size={16} />
+              </a>
+            )}
+          </>
+        );
+      },
+      h5: renderH5,
+      h6: renderH6,
+      hr: renderHr,
+      table: renderTable,
+      a: ({ href, children, className: linkClassName }) => {
+        const glossaryPrefix = href?.startsWith("#/catalog/glossary/")
+          ? "#/catalog/glossary/"
+          : href?.startsWith("#/glossary/")
+            ? "#/glossary/"
+            : "";
+        const term = glossaryPrefix
+          ? GLOSSARY_TOOLTIP_BY_ID.get(
+              decodeURIComponent(href!.slice(glossaryPrefix.length)),
+            )
+          : undefined;
+        if (term && sourceLocale === "en")
+          return (
+            <EnglishTermLink href={href!} id={term.id} name={term.english}>
+              {children}
+            </EnglishTermLink>
+          );
+        if (term)
+          return (
+            <a
+              href={href}
+              className={`${linkClassName ?? ""} has-tip`}
+            >
+              {children}
+              <span className="rule-tip" role="tooltip">
+                <strong>
+                  {term.name}
+                  {term.english && <em> · {term.english}</em>}
+                </strong>
+                {term.summary}…
+              </span>
+            </a>
+          );
+        return (
+          <a
+            href={href}
+            className={linkClassName}
+            {...(href?.startsWith("http")
+              ? { target: "_blank", rel: "noreferrer" }
+              : {})}
+          >
+            {children}
+          </a>
+        );
+      },
+    }),
+    [
+      sourceLocale,
+      directorHeading,
+      directorHeadingActions,
+      headingOffset,
+      articleId,
+    ],
+  );
+
   return (
     <div className={className}>
-      <Markdown
-        remarkPlugins={plugins}
-        components={{
-          section: ({ node, children, ...props }) => directorAbilityElement(node, children) ?? <section {...props}>{children}</section>,
-          div: ({ node, children, ...props }) => node?.properties['data-director-stats']
-            ? <DirectorStatBlock language={sourceLocale} heading={directorHeading} headingActions={directorHeadingActions}>{children}</DirectorStatBlock>
-            : directorAbilityElement(node, children) ?? <div {...props}>{children}</div>,
-          h1: ({ children }) => {
-            const Heading = headingTag(2 + headingOffset);
-            return <Heading id={headingId(plain(children))}>{children}</Heading>;
-          },
-          h2: ({ children }) => {
-            const Heading = headingTag(2 + headingOffset);
-            return <Heading id={headingId(plain(children))}>{children}</Heading>;
-          },
-          h3: ({ children }) => {
-            const Heading = headingTag(3 + headingOffset);
-            return <Heading id={headingId(plain(children))}>{children}</Heading>;
-          },
-          h4: ({ children }) => {
-            const id = headingId(plain(children));
-            const Heading = headingTag(3 + headingOffset);
-            const entry = articleId
-              ? CATALOG_LINK_BY_HEADING.get(`${articleId}:${id}`)
-              : undefined;
-            return (
-              <>
-                <Heading id={id}>{children}</Heading>
-                {entry && (
-                  <a
-                    className="rule-catalog-link"
-                    href={catalogEntryLink(entry)}
-                  >
-                    {sourceLocale === "en" ? "Catalog card · Add to hero" : "Карточка в каталоге · Добавить герою"} <Icon name="arrow-right" size={16} />
-                  </a>
-                )}
-              </>
-            );
-          },
-          h5: ({ children }) => {
-            const Heading = headingTag(4);
-            return <Heading id={headingId(plain(children))}>{children}</Heading>;
-          },
-          h6: ({ children }) => {
-            const Heading = headingTag(4);
-            return <Heading id={headingId(plain(children))}>{children}</Heading>;
-          },
-          /* Горизонтальные линии из источника (`---`, `***`, `___`) — типографский
-             мусор: разделы уже отделены заголовками и отступами. */
-          hr: () => null,
-          table: ({ children }) => (
-            <div className="rule-table">
-              <table>{children}</table>
-            </div>
-          ),
-          a: ({ href, children, className: linkClassName }) => {
-            const glossaryPrefix = href?.startsWith("#/catalog/glossary/")
-              ? "#/catalog/glossary/"
-              : href?.startsWith("#/glossary/")
-                ? "#/glossary/"
-                : "";
-            const term = glossaryPrefix
-              ? GLOSSARY_TOOLTIP_BY_ID.get(decodeURIComponent(href!.slice(glossaryPrefix.length)))
-              : undefined;
-            if (term && sourceLocale === "en") return <EnglishTermLink href={href!} id={term.id} name={term.english}>{children}</EnglishTermLink>;
-            if (term)
-              return (
-                <a
-                  href={href}
-                  className={`${linkClassName ?? ""} has-tip`}
-                >
-                  {children}
-                  <span className="rule-tip" role="tooltip">
-                    <strong>
-                      {term.name}
-                      {term.english && <em> · {term.english}</em>}
-                    </strong>
-                    {term.summary}…
-                  </span>
-                </a>
-              );
-            return (
-              <a
-                href={href}
-                className={linkClassName}
-                {...(href?.startsWith("http")
-                  ? { target: "_blank", rel: "noreferrer" }
-                  : {})}
-              >
-                {children}
-              </a>
-            );
-          },
-        }}
-      >
+      <Markdown remarkPlugins={plugins} components={components}>
         {text}
       </Markdown>
     </div>

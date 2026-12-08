@@ -13,6 +13,8 @@ import type {
 
 const REALTIME_FALLBACK_INTERVAL = 2500;
 const REALTIME_REPAIR_INTERVAL = 60_000;
+const isDocumentHidden = () =>
+  typeof document !== "undefined" && document.visibilityState === "hidden";
 
 export class TableError extends Error {
   constructor(
@@ -62,7 +64,7 @@ export function createSupabaseTableRepository(
   function subscribe(id: string, signal: string, onChange: () => void, onStatus?: (connected: boolean) => void) {
     let active = true;
     const refresh = () => {
-      if (active) onChange();
+      if (active && !isDocumentHidden()) onChange();
     };
     const channel = client
       .channel(`${signal}:${id}:${crypto.randomUUID()}`, {
@@ -93,11 +95,17 @@ export function createSupabaseTableRepository(
       if (ready) refresh();
     });
     if (typeof window !== "undefined") window.addEventListener("online", refresh);
+    if (typeof document !== "undefined" && typeof document.addEventListener === "function") {
+      document.addEventListener("visibilitychange", refresh);
+    }
     return () => {
       active = false;
       clearInterval(timer);
       void client.removeChannel(channel);
       if (typeof window !== "undefined") window.removeEventListener("online", refresh);
+      if (typeof document !== "undefined" && typeof document.removeEventListener === "function") {
+        document.removeEventListener("visibilitychange", refresh);
+      }
     };
   }
   const images = client.storage.from("table-images");
@@ -162,6 +170,23 @@ export function createHttpTableRepository(
       );
     return data as T;
   }
+  function poll(onChange: () => void) {
+    let active = true;
+    const refresh = () => {
+      if (active && !isDocumentHidden()) onChange();
+    };
+    const timer = setInterval(refresh, 750);
+    if (typeof document !== "undefined" && typeof document.addEventListener === "function") {
+      document.addEventListener("visibilitychange", refresh);
+    }
+    return () => {
+      active = false;
+      clearInterval(timer);
+      if (typeof document !== "undefined" && typeof document.removeEventListener === "function") {
+        document.removeEventListener("visibilitychange", refresh);
+      }
+    };
+  }
   return {
     list: async () =>
       (await request<{ tables: TableSummary[] }>("/api/tables")).tables,
@@ -183,14 +208,12 @@ export function createHttpTableRepository(
       await request(`/api/table-templates/${encodeURIComponent(id)}`, "DELETE");
     },
     subscribe(_id, onChange) {
-      const timer = setInterval(onChange, 750);
-      return () => clearInterval(timer);
+      return poll(onChange);
     },
     readBoardView: id => request<SharedBoardView>(`${tablePath(id)}/board-view`),
     writeBoardView: (id, command) => request<SharedBoardView>(`${tablePath(id)}/board-view`, "PUT", command),
     subscribeBoardView(_id, onChange) {
-      const timer = setInterval(onChange, 750);
-      return () => clearInterval(timer);
+      return poll(onChange);
     },
     async uploadBoardImage(id, assetId, image) {
       const response = await fetcher(imagePath(id, assetId), {

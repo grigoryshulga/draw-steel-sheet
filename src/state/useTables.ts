@@ -6,6 +6,18 @@ import type {
   TableSummary,
 } from "../lib/tables/types";
 
+const LIST_REFRESH_COMMANDS = new Set([
+  "create",
+  "join",
+  "rename",
+  "archive",
+  "delete",
+  "leave",
+  "kick",
+  "transfer",
+  "accept-transfer",
+]);
+
 export function useTables(lobbyVisible: boolean) {
   const [tables, setTables] = useState<TableSummary[]>([]);
   const [table, setTable] = useState<TableSnapshot | null>(null);
@@ -138,7 +150,35 @@ export function useTables(lobbyVisible: boolean) {
         } else if (tableId === selectedRef.current) {
           select(null);
         }
-        await refreshList().catch((e) => setError(e.message));
+        if (tableId === null || !result || LIST_REFRESH_COMMANDS.has(type)) {
+          await refreshList().catch((e) => setError(e.message));
+        } else {
+          setTables((prev) => {
+            const index = prev.findIndex((item) => item.id === result.id);
+            if (index < 0) return prev;
+            const current = prev[index];
+            const nextSummary: TableSummary = {
+              id: result.id,
+              name: result.name,
+              ownerId: result.ownerId,
+              ...(current.actorId !== undefined
+                ? { actorId: current.actorId }
+                : {}),
+              archived: result.archived,
+              revision: result.revision,
+              memberCount: result.memberCount,
+              updatedAt: result.updatedAt,
+            };
+            const next = [...prev];
+            next[index] = nextSummary;
+            next.sort(
+              (a, b) =>
+                b.updatedAt.localeCompare(a.updatedAt) ||
+                a.id.localeCompare(b.id),
+            );
+            return next;
+          });
+        }
         return result;
       } catch (e) {
         if (!(e instanceof TableError) || /^5|network|timeout/i.test(e.code)) {

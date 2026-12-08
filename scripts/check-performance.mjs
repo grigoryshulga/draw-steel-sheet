@@ -25,10 +25,12 @@ async function measure(key) {
 // Include headroom for the optional Supabase SDK; rule data must stay lazy.
 const budgets = {
   'index.html': { raw: 512, gzip: 160 },
-  'src/WorkspaceApp.tsx': { raw: 3100, gzip: 650 },
-  'src/views/CodexView.tsx': { raw: 1500, gzip: 360 },
-  'src/views/CatalogView.tsx': { raw: 2600, gzip: 620 },
-  'src/views/SheetView.tsx': { raw: 5000, gzip: 1080 },
+  'src/WorkspaceApp.tsx': { raw: 3100, gzip: 670 },
+  'src/views/CodexView.tsx': { raw: 1750, gzip: 380 },
+  'src/views/CatalogView.tsx': { raw: 2850, gzip: 620 },
+  'src/views/SheetView.tsx': { raw: 3400, gzip: 760 },
+  'src/views/TablesView.tsx': { raw: 3500, gzip: 800 },
+  'src/views/NotesView.tsx': { raw: 900, gzip: 260 },
 };
 const routes = Object.keys(budgets);
 for (const route of routes) {

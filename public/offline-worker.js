@@ -1,10 +1,16 @@
 /* Cache app assets only. Authenticated APIs and table snapshots never enter this cache. */
-const CACHE = "draw-steel-app-v1";
-const cacheable = url => url.origin === self.location.origin && !url.pathname.startsWith("/api/") && /\.(?:js|css|woff2|json|png|svg|webp)$/.test(url.pathname);
+const CACHE = "draw-steel-app-v2";
+const cacheable = url => url.origin === self.location.origin && !url.pathname.startsWith("/api/") && /\.(?:js|css|woff2|json|png|svg|webp|avif)$/.test(url.pathname);
 self.addEventListener("install", event => {
   event.waitUntil(caches.open(CACHE).then(cache => cache.add(new Request("./index.html", { cache: "reload" }))).then(() => self.skipWaiting()));
 });
-self.addEventListener("activate", event => event.waitUntil(self.clients.claim()));
+self.addEventListener("activate", event => {
+  event.waitUntil(
+    caches.keys()
+      .then(keys => Promise.all(keys.filter(key => key !== CACHE).map(key => caches.delete(key))))
+      .then(() => self.clients.claim())
+  );
+});
 self.addEventListener("message", event => {
   if (event.data?.type !== "CACHE_ASSETS" || !Array.isArray(event.data.urls)) return;
   event.waitUntil(caches.open(CACHE).then(cache => Promise.allSettled(event.data.urls.slice(0, 500).filter(value => {

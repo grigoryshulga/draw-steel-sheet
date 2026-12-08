@@ -1,14 +1,20 @@
 import { useLocale } from "../i18n/locale";
-import { useRef, useState } from "react";
+import { lazy, Suspense, useRef, useState } from "react";
 import { Button, Panel } from "../components/ui";
-import { MarkdownEditor } from "../components/MarkdownEditor";
+import { MarkdownPreview } from "../components/MarkdownPreview";
 import { Icon } from "../components/Icons";
 import { NOTE_SECTIONS } from "../data/notes";
-import { HeroProfileText } from "./hero/HeroProfileBlock";
+import { HeroProfileText } from "./hero/HeroProfileText";
 import { ProjectsPanel } from "./sheet/ProjectsPanel";
 import { useApp } from "../state/AppContext";
 import type { NoteSectionKey } from "../types";
 import "./NotesView.css";
+
+const MarkdownEditor = lazy(() =>
+  import("../components/MarkdownEditor").then((module) => ({
+    default: module.MarkdownEditor,
+  })),
+);
 
 /** Отдельная страница заметок героя по разделам. */
 export function NotesView() {
@@ -75,14 +81,28 @@ export function NotesView() {
                   onClick={() => toggleExpanded(section.key)} />}
               >
                 <div id={`note-editor-${section.key}`} className="note-section-editor">
-                  <MarkdownEditor
-                    value={character.notes[section.key]}
-                    placeholder={locale === "en" ? english[section.key][1] : section.placeholder}
-                    aria-label={`${t("Журнал", "Journal")}: ${label}`}
-                    toolbarContainer={activeSection === section.key ? toolbarContainer : null}
-                    onFocus={() => setActiveSection(section.key)}
-                    onChange={(text) => setNote(section.key, text)}
-                  />
+                  <Suspense
+                    fallback={
+                      <div className="markdown-editor">
+                        <div
+                          className="markdown-editor-loading"
+                          role="status"
+                          aria-label={t("Загрузка редактора", "Loading editor")}
+                        >
+                          <MarkdownPreview text={character.notes[section.key]} />
+                        </div>
+                      </div>
+                    }
+                  >
+                    <MarkdownEditor
+                      value={character.notes[section.key]}
+                      placeholder={locale === "en" ? english[section.key][1] : section.placeholder}
+                      aria-label={`${t("Журнал", "Journal")}: ${label}`}
+                      toolbarContainer={activeSection === section.key ? toolbarContainer : null}
+                      onFocus={() => setActiveSection(section.key)}
+                      onChange={(text) => setNote(section.key, text)}
+                    />
+                  </Suspense>
                 </div>
               </Panel>
             );

@@ -5,13 +5,17 @@ import { ViewErrorBoundary } from "./components/ViewErrorBoundary";
 import { AuthGate } from "./views/AuthGate";
 
 // Public reading and sign-in do not need hero calculations or editing data.
-const WorkspaceApp = lazy(() => import("./WorkspaceApp"));
+const loadWorkspaceApp = () => import("./WorkspaceApp");
+const WorkspaceApp = lazy(loadWorkspaceApp);
 
 export default function App() {
   const { t } = useLocale();
   const beforeSignOut = useRef<() => Promise<void>>(async () => undefined);
   return (
-    <AuthGate beforeSignOut={() => beforeSignOut.current()}>
+    <AuthGate
+      beforeSignOut={() => beforeSignOut.current()}
+      preloadWorkspace={loadWorkspaceApp}
+    >
       <ViewErrorBoundary>
         <Suspense fallback={<LoadingScreen label={t("Загрузка листа", "Loading the sheet")} />}>
           <WorkspaceApp beforeSignOut={beforeSignOut} />

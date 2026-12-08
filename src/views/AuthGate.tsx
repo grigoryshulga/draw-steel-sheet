@@ -1,6 +1,6 @@
 import { SiteLanguageSwitch } from "../components/LanguageSwitch";
 import { useLocale } from "../i18n/locale";
-import { useEffect, useState, type FormEvent, type ReactNode } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from "react";
 import type { Session } from "@supabase/supabase-js";
 import { supabase, supabaseEnabled } from "../lib/supabase";
 import { AccountContext, StorageScope } from "../state/StorageScope";
@@ -15,9 +15,11 @@ import { readOfflineAccount, rememberOfflineAccount } from "../lib/offline-accou
 export function AuthGate({
   children,
   beforeSignOut,
+  preloadWorkspace,
 }: {
   children: ReactNode;
   beforeSignOut?: () => Promise<void>;
+  preloadWorkspace?: () => Promise<unknown>;
 }) {
   const { t } = useLocale();
   const [session, setSession] = useState<Session | null>(null);
@@ -73,11 +75,38 @@ export function AuthGate({
   }, []);
 
   useEffect(() => {
+    if (!preloadWorkspace || !supabaseEnabled) return;
+    // Start fetching WorkspaceApp in parallel with getSession() on private routes,
+    // without touching guest public-reading routes.
+    if (session || offlineAccount || (loading && !GUEST_TABS.includes(tab))) {
+      void preloadWorkspace().catch(() => undefined);
+    }
+  }, [preloadWorkspace, session, offlineAccount, loading, tab]);
+
+  useEffect(() => {
     if (supabaseEnabled && !session && !offlineAccount) {
       document.title = GUEST_TABS.includes(tab) ? t("Кодекс — Достать листы!", "Codex — Dostat Listy!")
         : t("Вход — Достать листы!", "Sign in — Dostat Listy!");
     }
   }, [tab, session, offlineAccount, t]);
+
+  const cancelSignOut = useCallback(() => setPendingSignOut(null), []);
+  const signOutRef = useRef<() => Promise<void>>(async () => undefined);
+  const triggerSignOut = useCallback(() => {
+    void signOutRef.current();
+  }, []);
+  const user = session?.user ?? offlineAccount;
+  const userEmail = user?.email ?? "";
+  const accountContextValue = useMemo(
+    () => ({
+      email: userEmail,
+      signingOut,
+      signOut: triggerSignOut,
+      pendingSignOut,
+      cancelSignOut,
+    }),
+    [userEmail, signingOut, triggerSignOut, pendingSignOut, cancelSignOut],
+  );
 
   if (!supabaseEnabled || !supabase) return children;
 
@@ -127,10 +156,10 @@ export function AuthGate({
       setSigningOut(false);
     }
   }
+  signOutRef.current = signOut;
 
   // Public reading does not depend on the session request completing. Authenticated
   // character controls still wait for the normal session boundary below.
-  const user = session?.user ?? offlineAccount;
   if (loading && !user && GUEST_TABS.includes(tab)) {
     return <GuestApp tab={tab} onSignIn={() => setTab("sheet")} />;
   }
@@ -222,15 +251,7 @@ export function AuthGate({
   return (
     <>
       <StorageScope.Provider key={user.id} value={user.id}>
-        <AccountContext.Provider
-          value={{
-            email: user.email ?? "",
-            signingOut,
-            signOut: () => void signOut(),
-            pendingSignOut,
-            cancelSignOut: () => setPendingSignOut(null),
-          }}
-        >
+        <AccountContext.Provider value={accountContextValue}>
           {error && (
             <p className="auth-account-error" role="alert">
               {error}

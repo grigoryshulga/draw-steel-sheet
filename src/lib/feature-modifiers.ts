@@ -3,6 +3,7 @@ import {
   ancestryTraitIdsFromNames,
   type AncestryFeatureRule,
 } from "../data/ancestry-feature-rules";
+import { GENERATED_CLASS_FEATURES } from "../data/class-features/skeleton";
 import type {
   FeatureAmount,
   FeatureEffect,
@@ -10,8 +11,11 @@ import type {
   FeatureFilter,
   FeatureStat,
 } from "../data/class-features/types";
-import type { Ability, Character, CharacteristicKey } from "../types";
-import { activeClassFeatureEffects } from "./class-features";
+import type { Ability, Character, CharacteristicKey, InventoryItem } from "../types";
+import {
+  activeClassFeatureEffects,
+  classFeatureRegistryVersion,
+} from "./class-features";
 import { featureConditionMet } from "./feature-conditions";
 import { normalizeItemEffects } from "./item-effects";
 import { echelon } from "./progression";
@@ -60,21 +64,210 @@ function selectedAncestryIds(
   );
 }
 
+const EMPTY_ANCESTRY_RULES: AncestryFeatureRule[] = [];
+const EMPTY_STRING_ENTRIES: readonly (readonly [string, string])[] = [];
+
+/**
+ * Lazily-built index of ancestry rules by normalized ancestry name.
+ * Rebuilt whenever `ANCESTRY_FEATURE_RULES.length` changes (e.g. in tests).
+ */
+let indexedAncestryLength = -1;
+let ancestryRulesByName = new Map<string, AncestryFeatureRule[]>();
+
+function ancestryRulesFor(ancestry: string): AncestryFeatureRule[] {
+  if (indexedAncestryLength !== ANCESTRY_FEATURE_RULES.length) {
+    ancestryRulesByName = new Map();
+    for (const rule of ANCESTRY_FEATURE_RULES) {
+      const key = normalize(rule.ancestryName);
+      const bucket = ancestryRulesByName.get(key);
+      if (bucket) bucket.push(rule);
+      else ancestryRulesByName.set(key, [rule]);
+    }
+    indexedAncestryLength = ANCESTRY_FEATURE_RULES.length;
+  }
+  return ancestryRulesByName.get(ancestry) ?? EMPTY_ANCESTRY_RULES;
+}
+
+function sameList(
+  cached: readonly unknown[] | undefined,
+  current: readonly unknown[] | undefined,
+): boolean {
+  if (cached === current) return true;
+  if (!cached || !current || cached.length !== current.length) return false;
+  for (let i = 0; i < cached.length; i += 1) {
+    if (cached[i] !== current[i]) return false;
+  }
+  return true;
+}
+
+interface CachedAncestryRules {
+  rulesLength: number;
+  enabled: boolean;
+  ancestry: string;
+  traitIds: readonly unknown[] | undefined;
+  traits: readonly unknown[] | undefined;
+  value: AncestryFeatureRule[];
+}
+
+const ACTIVE_ANCESTRY_CACHE = new WeakMap<Character, CachedAncestryRules>();
+
 /** Ancestry rules of the current ancestry only; unknown, foreign and duplicate IDs drop out. */
 function activeAncestryRules(character: Character): AncestryFeatureRule[] {
   const automation = character.automation;
-  if (!automation?.enabled) return [];
-  const ancestry = normalize(character.ancestry ?? "");
-  if (!ancestry) return [];
+  const enabled = Boolean(automation?.enabled);
+  const rawAncestry = character.ancestry ?? "";
+  const canonical = Array.isArray(automation?.ancestryTraitIds)
+    ? automation.ancestryTraitIds
+    : undefined;
+  const legacyTraits = canonical !== undefined ? undefined : automation?.ancestryTraits;
+  const rulesLength = ANCESTRY_FEATURE_RULES.length;
 
-  const ids = new Set(selectedAncestryIds(character, automation));
-  if (!ids.size) return [];
+  const cached = ACTIVE_ANCESTRY_CACHE.get(character);
+  if (
+    cached &&
+    cached.rulesLength === rulesLength &&
+    cached.enabled === enabled &&
+    cached.ancestry === rawAncestry &&
+    sameList(cached.traitIds, canonical) &&
+    (canonical !== undefined || sameList(cached.traits, legacyTraits))
+  ) {
+    return cached.value;
+  }
 
-  return ANCESTRY_FEATURE_RULES.filter(
-    (rule) =>
-      normalize(rule.ancestryName) === ancestry && ids.has(rule.id),
-  );
+  let value: AncestryFeatureRule[];
+  if (!enabled || !automation) {
+    value = EMPTY_ANCESTRY_RULES;
+  } else {
+    const ancestry = normalize(rawAncestry);
+    if (!ancestry) {
+      value = EMPTY_ANCESTRY_RULES;
+    } else {
+      const ids = new Set(selectedAncestryIds(character, automation));
+      if (!ids.size) {
+        value = EMPTY_ANCESTRY_RULES;
+      } else {
+        const candidates = ancestryRulesFor(ancestry);
+        value = candidates.filter((rule) => ids.has(rule.id));
+      }
+    }
+  }
+
+  ACTIVE_ANCESTRY_CACHE.set(character, {
+    rulesLength,
+    enabled,
+    ancestry: rawAncestry,
+    traitIds: canonical ? [...canonical] : undefined,
+    traits: legacyTraits ? [...legacyTraits] : undefined,
+    value,
+  });
+  return value;
 }
+
+/** Fast deterministic deduplication key for equipped inventory items with effects. */
+function itemIdentityKey(
+  item: { name: string; category: string; notes: string },
+  effects: readonly { field: string; value: number }[],
+): string {
+  const sorted =
+    effects.length > 1
+      ? [...effects].sort((a, b) =>
+          a.field < b.field ? -1 : a.field > b.field ? 1 : a.value - b.value,
+        )
+      : effects;
+  const name = item.name ?? "";
+  const category = item.category ?? "";
+  const notes = item.notes ?? "";
+  let key = `${name.length}:${name}\0${category.length}:${category}\0${notes.length}:${notes}`;
+  for (let i = 0; i < sorted.length; i += 1) {
+    key += `\0${sorted[i].field}=${sorted[i].value}`;
+  }
+  return key;
+}
+
+interface InventoryItemStamp {
+  item: InventoryItem;
+  equipped: boolean;
+  qty: number;
+  name: string;
+  category: string;
+  notes: string;
+  effects: InventoryItem["effects"];
+  effectsLen: number;
+}
+
+function snapshotInventory(
+  inventory: readonly InventoryItem[] | undefined,
+): InventoryItemStamp[] | undefined {
+  if (!inventory?.length) return undefined;
+  const stamps: InventoryItemStamp[] = new Array(inventory.length);
+  for (let i = 0; i < inventory.length; i += 1) {
+    const item = inventory[i];
+    stamps[i] = {
+      item,
+      equipped: item.equipped,
+      qty: item.qty,
+      name: item.name,
+      category: item.category,
+      notes: item.notes,
+      effects: item.effects,
+      effectsLen: Array.isArray(item.effects) ? item.effects.length : -1,
+    };
+  }
+  return stamps;
+}
+
+function sameInventory(
+  cachedRef: readonly InventoryItem[] | undefined,
+  cachedStamps: InventoryItemStamp[] | undefined,
+  current: readonly InventoryItem[] | undefined,
+): boolean {
+  if (cachedRef !== current) return false;
+  const len = current?.length ?? 0;
+  if (!len) return cachedStamps === undefined;
+  if (!cachedStamps || cachedStamps.length !== len || !current) return false;
+  for (let i = 0; i < len; i += 1) {
+    const stamp = cachedStamps[i];
+    const item = current[i];
+    if (
+      stamp.item !== item ||
+      stamp.equipped !== item.equipped ||
+      stamp.qty !== item.qty ||
+      stamp.effects !== item.effects ||
+      stamp.effectsLen !== (Array.isArray(item.effects) ? item.effects.length : -1) ||
+      (stamp.effectsLen > 0 &&
+        (stamp.name !== item.name ||
+          stamp.category !== item.category ||
+          stamp.notes !== item.notes))
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+interface CachedFeatureSources {
+  registryVersion: number;
+  classFeaturesLength: number;
+  ancestryRulesLength: number;
+  enabled: boolean;
+  ancestryRules: AncestryFeatureRule[];
+  className: string;
+  level: number;
+  subclass: string;
+  kit: string;
+  automationRef: Character["automation"];
+  selectionsRef: Record<string, string> | undefined;
+  inventoryRef: readonly InventoryItem[] | undefined;
+  inventoryStamps: InventoryItemStamp[] | undefined;
+  value: ActiveFeatureSource[];
+}
+
+interface CharacterSourceSlots {
+  standard?: CachedFeatureSources;
+  withOff?: CachedFeatureSources;
+}
+
+const ACTIVE_SOURCES_CACHE = new WeakMap<Character, CharacterSourceSlots>();
 
 /**
  * Выборы класса, черты происхождения и особенности нового реестра в одном проходе;
@@ -88,8 +281,41 @@ function activeFeatureSources(
   character: Character,
   includeClassFeatureEffects = false,
 ): ActiveFeatureSource[] {
+  const enabled = Boolean(character.automation?.enabled);
+  const ancestryRules = activeAncestryRules(character);
+  const registryVersion = classFeatureRegistryVersion();
+  const classFeaturesLength = GENERATED_CLASS_FEATURES.length;
+  const ancestryRulesLength = ANCESTRY_FEATURE_RULES.length;
+  const className = character.className ?? "";
+  const level = character.level;
+  const subclass = character.subclass ?? "";
+  const kit = character.kit ?? "";
+  const automationRef = character.automation;
+  const selectionsRef = automationRef?.classFeatureSelections;
+  const inventoryRef = enabled ? character.inventory : undefined;
+
+  let slots = ACTIVE_SOURCES_CACHE.get(character);
+  const cached = includeClassFeatureEffects ? slots?.withOff : slots?.standard;
+  if (
+    cached &&
+    cached.registryVersion === registryVersion &&
+    cached.classFeaturesLength === classFeaturesLength &&
+    cached.ancestryRulesLength === ancestryRulesLength &&
+    cached.enabled === enabled &&
+    cached.ancestryRules === ancestryRules &&
+    cached.className === className &&
+    cached.level === level &&
+    cached.subclass === subclass &&
+    cached.kit === kit &&
+    cached.automationRef === automationRef &&
+    cached.selectionsRef === selectionsRef &&
+    (!enabled || sameInventory(cached.inventoryRef, cached.inventoryStamps, inventoryRef))
+  ) {
+    return cached.value;
+  }
+
   const sources: ActiveFeatureSource[] = [];
-  for (const rule of activeAncestryRules(character)) {
+  for (const rule of ancestryRules) {
     sources.push({
       sourceId: rule.id,
       sourceName: rule.name,
@@ -99,31 +325,57 @@ function activeFeatureSources(
 
   // Классовые особенности дают эффекты только при включённом авторасчёте,
   // как и остальные источники; показ фич на листе от флага не зависит.
-  if (!character.automation?.enabled && !includeClassFeatureEffects) {
-    return sources;
-  }
+  if (enabled || includeClassFeatureEffects) {
+    if (enabled && inventoryRef?.length) {
+      const seenItems = new Set<string>();
+      for (const item of inventoryRef) {
+        if (!item.equipped || !(item.qty > 0) || !Array.isArray(item.effects) || !item.effects.length) {
+          continue;
+        }
+        const effects = normalizeItemEffects(item.effects);
+        if (!effects.length) continue;
+        const identity = itemIdentityKey(item, effects);
+        if (seenItems.has(identity)) continue;
+        seenItems.add(identity);
+        sources.push({
+          sourceId: `item:${item.id}`,
+          sourceName: item.name,
+          effects: effects.map((effect) => ({ kind: "field", ...effect })),
+        });
+      }
+    }
 
-  if (character.automation?.enabled) {
-    const seenItems = new Set<string>();
-    for (const item of character.inventory ?? []) {
-      if (!item.equipped || !(item.qty > 0)) continue;
-      const effects = normalizeItemEffects(item.effects);
-      if (!effects.length) continue;
-      const identity = JSON.stringify([item.name, item.category, item.notes,
-        effects.map(({ field, value }) => [field, value]).sort((a, b) => JSON.stringify(a).localeCompare(JSON.stringify(b)))]);
-      if (seenItems.has(identity)) continue;
-      seenItems.add(identity);
-      sources.push({ sourceId: `item:${item.id}`, sourceName: item.name,
-        effects: effects.map((effect) => ({ kind: "field", ...effect })) });
+    const seen = new Set(sources.map((source) => source.sourceId));
+    for (const feature of activeClassFeatureEffects(character)) {
+      if (seen.has(feature.sourceId)) continue;
+      seen.add(feature.sourceId);
+      sources.push(feature);
     }
   }
 
-  const seen = new Set(sources.map((source) => source.sourceId));
-  for (const feature of activeClassFeatureEffects(character)) {
-    if (seen.has(feature.sourceId)) continue;
-    seen.add(feature.sourceId);
-    sources.push(feature);
+  const entry: CachedFeatureSources = {
+    registryVersion: classFeatureRegistryVersion(),
+    classFeaturesLength: GENERATED_CLASS_FEATURES.length,
+    ancestryRulesLength,
+    enabled,
+    ancestryRules,
+    className,
+    level,
+    subclass,
+    kit,
+    automationRef,
+    selectionsRef,
+    inventoryRef,
+    inventoryStamps: enabled ? snapshotInventory(inventoryRef) : undefined,
+    value: sources,
+  };
+  if (!slots) {
+    slots = {};
+    ACTIVE_SOURCES_CACHE.set(character, slots);
   }
+  if (includeClassFeatureEffects) slots.withOff = entry;
+  else slots.standard = entry;
+
   return sources;
 }
 
@@ -145,29 +397,39 @@ export function applyCharacteristicEffects(
   return result;
 }
 
-/** Эффекты характеристик активных источников героя (только при `automation.enabled`). */
-function activeCharacteristicEffects(character: Character): FeatureEffect[] {
-  return activeFeatureSources(character).flatMap((source) => source.effects);
+interface CachedEffectiveCharacteristics {
+  sources: ActiveFeatureSource[];
+  might: number;
+  agility: number;
+  reason: number;
+  intuition: number;
+  presence: number;
+  value: Record<CharacteristicKey, number>;
 }
 
-/** Нулевая запись-база для подсчёта одних только прибавок. */
-const ZERO_CHARACTERISTICS: Record<CharacteristicKey, number> = {
-  might: 0,
-  agility: 0,
-  reason: 0,
-  intuition: 0,
-  presence: 0,
-};
+const EFFECTIVE_CHARACTERISTICS_CACHE = new WeakMap<
+  Character,
+  CachedEffectiveCharacteristics
+>();
 
 /** Сумма прибавок активных источников к одной характеристике. */
 export function featureCharacteristicBonus(
   character: Character,
   key: CharacteristicKey,
 ): number {
-  return applyCharacteristicEffects(
-    ZERO_CHARACTERISTICS,
-    activeCharacteristicEffects(character),
-  )[key];
+  let total = 0;
+  for (const source of activeFeatureSources(character)) {
+    for (const effect of source.effects) {
+      if (
+        effect.kind === "characteristic" &&
+        effect.key === key &&
+        Number.isFinite(effect.value)
+      ) {
+        total += effect.value;
+      }
+    }
+  }
+  return total;
 }
 
 /** Named characteristic effects use the same active sources as effectiveCharacteristics. */
@@ -190,10 +452,43 @@ export function featureCharacteristicContributions(
 export function effectiveCharacteristics(
   character: Character,
 ): Record<CharacteristicKey, number> {
-  return applyCharacteristicEffects(
-    character.characteristics,
-    activeCharacteristicEffects(character),
-  );
+  const sources = activeFeatureSources(character);
+  const base = character.characteristics;
+  const cached = EFFECTIVE_CHARACTERISTICS_CACHE.get(character);
+  if (
+    cached &&
+    cached.sources === sources &&
+    cached.might === base.might &&
+    cached.agility === base.agility &&
+    cached.reason === base.reason &&
+    cached.intuition === base.intuition &&
+    cached.presence === base.presence
+  ) {
+    return { ...cached.value };
+  }
+
+  const value = { ...base };
+  for (let i = 0; i < sources.length; i += 1) {
+    const effects = sources[i].effects;
+    for (let j = 0; j < effects.length; j += 1) {
+      const effect = effects[j];
+      if (effect.kind !== "characteristic") continue;
+      const bonus = Number.isFinite(effect.value) ? effect.value : 0;
+      const current = value[effect.key];
+      value[effect.key] = (typeof current === "number" ? current : 0) + bonus;
+    }
+  }
+
+  EFFECTIVE_CHARACTERISTICS_CACHE.set(character, {
+    sources,
+    might: base.might,
+    agility: base.agility,
+    reason: base.reason,
+    intuition: base.intuition,
+    presence: base.presence,
+    value,
+  });
+  return { ...value };
 }
 
 /** Значение эффекта: число как есть, характеристика или уровень героя. */
@@ -450,6 +745,81 @@ export interface DamageImmunityOptions {
   includeWhenAutomationOff?: boolean;
 }
 
+function snapshotStringRecord(
+  record: Record<string, string> | undefined,
+): readonly (readonly [string, string])[] {
+  if (!record || typeof record !== "object") return EMPTY_STRING_ENTRIES;
+  const keys = Object.keys(record);
+  if (!keys.length) return EMPTY_STRING_ENTRIES;
+  const entries: [string, string][] = new Array(keys.length);
+  for (let i = 0; i < keys.length; i += 1) {
+    const key = keys[i];
+    entries[i] = [key, record[key]];
+  }
+  return entries;
+}
+
+function sameStringRecord(
+  cached: readonly (readonly [string, string])[],
+  current: Record<string, string> | undefined,
+): boolean {
+  if (!current || typeof current !== "object") return cached.length === 0;
+  let count = 0;
+  for (const key in current) {
+    if (Object.prototype.hasOwnProperty.call(current, key)) count += 1;
+  }
+  if (count !== cached.length) return false;
+  for (let i = 0; i < cached.length; i += 1) {
+    if (current[cached[i][0]] !== cached[i][1]) return false;
+  }
+  return true;
+}
+
+function cloneImmunities(
+  immunities: readonly FeatureDamageImmunity[],
+): FeatureDamageImmunity[] {
+  return immunities.map((entry) => ({
+    sourceId: entry.sourceId,
+    sourceName: entry.sourceName,
+    types: [...entry.types],
+    value: entry.value,
+  }));
+}
+
+interface CachedDamageImmunities {
+  sources: ActiveFeatureSource[];
+  level: number;
+  className: string;
+  subclass: string;
+  kit: string;
+  secondaryKit: string | undefined;
+  might: number;
+  agility: number;
+  reason: number;
+  intuition: number;
+  presence: number;
+  lightArmor: boolean;
+  lightWeapon: boolean;
+  selections: readonly (readonly [string, string])[];
+  resourceName: string | undefined;
+  resourceCurrent: number | undefined;
+  runtimeRef: Character["runtime"];
+  formsRef: readonly string[] | undefined;
+  formsLen: number;
+  runtimeResourcesRef: Record<string, number> | undefined;
+  furyTurnRef: NonNullable<Character["runtime"]>["furyTurn"];
+  furyActive: boolean | undefined;
+  furyPeak: number | undefined;
+  value: FeatureDamageImmunity[];
+}
+
+interface CharacterImmunitySlots {
+  standard?: CachedDamageImmunities;
+  withOff?: CachedDamageImmunities;
+}
+
+const DAMAGE_IMMUNITIES_CACHE = new WeakMap<Character, CharacterImmunitySlots>();
+
 /**
  * Иммунитеты к урону активных источников: значение — показатель из эффекта,
  * умноженный на `multiplier`. Итог берётся по каждому типу урона («увеличивается
@@ -460,14 +830,63 @@ export function featureDamageImmunities(
   character: Character,
   options: DamageImmunityOptions = {},
 ): FeatureDamageImmunity[] {
+  const includeOff = options.includeWhenAutomationOff === true;
+  const sources = activeFeatureSources(character, includeOff);
+  const base = character.characteristics;
+  const level = character.level;
+  const className = character.className ?? "";
+  const subclass = character.subclass ?? "";
+  const kit = character.kit ?? "";
+  const secondaryKit = character.secondaryKit;
+  const lightArmor = character.automation?.equipment?.lightArmor === true;
+  const lightWeapon = character.automation?.equipment?.lightWeapon === true;
+  const selections = character.automation?.classFeatureSelections;
+  const resourceName = character.heroicResource?.name;
+  const resourceCurrent = character.heroicResource?.current;
+  const runtimeRef = character.runtime;
+  const formsRef = runtimeRef?.forms;
+  const formsLen = Array.isArray(formsRef) ? formsRef.length : -1;
+  const runtimeResourcesRef = runtimeRef?.resources;
+  const furyTurnRef = runtimeRef?.furyTurn;
+  const furyActive = furyTurnRef?.active;
+  const furyPeak = furyTurnRef?.peak;
+
+  let slots = DAMAGE_IMMUNITIES_CACHE.get(character);
+  const cached = includeOff ? slots?.withOff : slots?.standard;
+  if (
+    cached &&
+    cached.sources === sources &&
+    cached.level === level &&
+    cached.className === className &&
+    cached.subclass === subclass &&
+    cached.kit === kit &&
+    cached.secondaryKit === secondaryKit &&
+    cached.might === base.might &&
+    cached.agility === base.agility &&
+    cached.reason === base.reason &&
+    cached.intuition === base.intuition &&
+    cached.presence === base.presence &&
+    cached.lightArmor === lightArmor &&
+    cached.lightWeapon === lightWeapon &&
+    cached.resourceName === resourceName &&
+    cached.resourceCurrent === resourceCurrent &&
+    cached.runtimeRef === runtimeRef &&
+    cached.formsRef === formsRef &&
+    cached.formsLen === formsLen &&
+    cached.runtimeResourcesRef === runtimeResourcesRef &&
+    cached.furyTurnRef === furyTurnRef &&
+    cached.furyActive === furyActive &&
+    cached.furyPeak === furyPeak &&
+    sameStringRecord(cached.selections, selections)
+  ) {
+    return cached.value.length ? cloneImmunities(cached.value) : [];
+  }
+
   const best = new Map<
     string,
     { type: string; value: number; sourceId: string; sourceName: string }
   >();
-  for (const source of activeFeatureSources(
-    character,
-    options.includeWhenAutomationOff === true,
-  )) {
+  for (const source of sources) {
     for (const effect of source.effects) {
       if (effect.kind !== "damageImmunity") continue;
       if (!featureConditionMet(character, effect.when)) continue;
@@ -505,7 +924,42 @@ export function featureDamageImmunities(
       });
     }
   }
-  return [...grouped.values()];
+  const value = [...grouped.values()];
+
+  const cacheEntry: CachedDamageImmunities = {
+    sources,
+    level,
+    className,
+    subclass,
+    kit,
+    secondaryKit,
+    might: base.might,
+    agility: base.agility,
+    reason: base.reason,
+    intuition: base.intuition,
+    presence: base.presence,
+    lightArmor,
+    lightWeapon,
+    selections: snapshotStringRecord(selections),
+    resourceName,
+    resourceCurrent,
+    runtimeRef,
+    formsRef,
+    formsLen,
+    runtimeResourcesRef,
+    furyTurnRef,
+    furyActive,
+    furyPeak,
+    value,
+  };
+  if (!slots) {
+    slots = {};
+    DAMAGE_IMMUNITIES_CACHE.set(character, slots);
+  }
+  if (includeOff) slots.withOff = cacheEntry;
+  else slots.standard = cacheEntry;
+
+  return value.length ? cloneImmunities(value) : [];
 }
 
 export function featureAbilityDamageContributions(
