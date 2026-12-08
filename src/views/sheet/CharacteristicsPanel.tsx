@@ -1,3 +1,4 @@
+import { memo } from "react";
 import { useLocale } from "../../i18n/locale";
 import { Field, Panel, Stepper, TextInput } from "../../components/ui";
 import { CharacteristicGlyph } from "../../components/CharacteristicGlyph";
@@ -11,7 +12,7 @@ import { StatBreakdown } from "./StatBreakdown";
 import "./CharacteristicsPanel.css";
 
 /** Пять характеристик с тестами и порогами тиров. */
-export function CharacteristicsPanel() {
+export const CharacteristicsPanel = memo(function CharacteristicsPanel() {
   const { t, locale } = useLocale();
   const { character, derived, patch, readOnly } = useApp();
   // Эффективные значения считает движок (сохранённое + бонусы особенностей,
@@ -186,4 +187,4 @@ export function CharacteristicsPanel() {
       </div>
     </Panel>
   );
-}
+});

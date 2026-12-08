@@ -1,3 +1,4 @@
+import { memo } from "react";
 import { useLocale } from "../../i18n/locale";
 import { Button, Chip, Panel } from "../../components/ui";
 import { Icon } from "../../components/Icons";
@@ -5,8 +6,10 @@ import { SKILL_GROUPS, SKILL_GROUP_TONES, SKILL_ORIGINALS } from "../../data/ski
 import { useApp } from "../../state/AppContext";
 import "./SkillsPanel.css";
 
+const KNOWN_SKILLS = new Set(SKILL_GROUPS.flatMap((group) => group.skills));
+
 /** Навыки героя рядом с характеристиками. */
-export function SkillsPanel() {
+export const SkillsPanel = memo(function SkillsPanel() {
   const { t, locale } = useLocale();
   const { character, goTo, readOnly } = useApp();
   const selected = new Set(character.skills);
@@ -14,8 +17,7 @@ export function SkillsPanel() {
     ...group,
     items: group.skills.filter((skill) => selected.has(skill)),
   })).filter((group) => group.items.length > 0);
-  const known = new Set(SKILL_GROUPS.flatMap((group) => group.skills));
-  const extras = character.skills.filter((skill) => !known.has(skill));
+  const extras = character.skills.filter((skill) => !KNOWN_SKILLS.has(skill));
   return (
     <Panel
       title={t("Навыки", "Skills")}
@@ -62,4 +64,4 @@ export function SkillsPanel() {
       )}
     </Panel>
   );
-}
+});

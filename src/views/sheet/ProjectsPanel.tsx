@@ -10,7 +10,7 @@ import {
   TextInput,
 } from "../../components/ui";
 import { makeId } from "../../data/templates";
-import { CHARACTERISTICS } from "../../lib/rules";
+import { CHARACTERISTICS } from "../../lib/rule-display";
 import { adjustProjectPoints, projectProgress } from "../../lib/projects";
 import { useApp } from "../../state/AppContext";
 import type { ProjectRow } from "../../types";

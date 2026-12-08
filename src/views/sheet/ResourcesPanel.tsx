@@ -1,6 +1,6 @@
 import { resourceAmount, resourceFrequency, resourceHelpLine, resourceLabel, resourceName as displayResourceName } from "../../i18n/resource-language";
 import { useLocale } from "../../i18n/locale";
-import { lazy, Suspense, useState, type ReactNode } from "react";
+import { lazy, memo, Suspense, useState, type ReactNode } from "react";
 import { HelpTooltip } from "../../components/HelpTooltip";
 import { Button, NumberInput, Panel } from "../../components/ui";
 import { heroicResourceName } from "../../data/classes";
@@ -215,7 +215,7 @@ function ResourceGains({
 }
 
 /** Ресурсы боя, независимые от здоровья и восстановлений. */
-export function ResourcesPanel() {
+export const ResourcesPanel = memo(function ResourcesPanel() {
   const { t, locale } = useLocale();
   const { character, performGameAction, readOnly, update } = useApp();
   const [editDrama, setEditDrama] = useState(false);
@@ -288,4 +288,4 @@ export function ResourcesPanel() {
       </Suspense>}
     </Panel>
   );
-}
+});

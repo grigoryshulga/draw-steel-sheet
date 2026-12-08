@@ -7,7 +7,7 @@ import {
   SAVE_ENDS_TARGET,
 } from "../../data/conditions";
 import { useApp } from "../../state/AppContext";
-import { featureStatBonus, featureStatContributions } from "../../lib/feature-modifiers";
+import { featureStatContributions } from "../../lib/feature-modifiers";
 import type { ConditionEnd, ConditionState } from "../../types";
 import "./ConditionsPanel.css";
 
@@ -21,8 +21,8 @@ export function ConditionsPanel() {
   const [newEnd, setNewEnd] = useState<ConditionEnd>("save");
   const [lastSaveRoll, setLastSaveRoll] = useState<Record<string, string>>({});
   const [compact, setCompact] = useState(false);
-  const saveBonus = featureStatBonus(character, "save");
   const saveContributions = featureStatContributions(character, "save");
+  const saveBonus = saveContributions.reduce((total, contribution) => total + contribution.value, 0);
   const saveSources = saveContributions.map((contribution) => contribution.sourceName).join(", ");
 
   const entries = CONDITIONS.map((condition) => {

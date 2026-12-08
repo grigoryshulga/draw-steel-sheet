@@ -41,7 +41,6 @@ import { AppContext } from "./state/AppContext";
 import type { AppTheme } from "./types";
 import { deriveStats } from "./lib/rules";
 import { createRollEntry, type RollConfig, type RollEntry } from "./lib/roll";
-import { RollDialog } from "./views/sheet/RollDialog";
 import "./components/BuilderPage.css";
 import { ViewErrorBoundary } from "./components/ViewErrorBoundary";
 import { useHeroLifecycle } from "./state/useHeroLifecycle";
@@ -52,8 +51,9 @@ import { belongsToTableCombat } from "./lib/tables/combat";
 import { useTables } from "./state/useTables";
 import { useTableCombatSync } from "./state/useTableCombatSync";
 
+const loadTablesView = () => import("./views/TablesView");
 const TablesView = lazy(() =>
-  import("./views/TablesView").then((module) => ({
+  loadTablesView().then((module) => ({
     default: module.TablesView,
   })),
 );
@@ -68,19 +68,27 @@ const HistoryDialog = lazy(() =>
     default: module.HistoryDialog,
   })),
 );
+const RollDialog = lazy(() =>
+  import("./views/sheet/RollDialog").then((module) => ({
+    default: module.RollDialog,
+  })),
+);
+const loadSheetView = () => import("./views/SheetView");
 const SheetView = lazy(() =>
-  import("./views/SheetView").then((module) => ({ default: module.SheetView })),
+  loadSheetView().then((module) => ({ default: module.SheetView })),
 );
 const SettingsView = lazy(() =>
   import("./views/SettingsView").then((module) => ({
     default: module.SettingsView,
   })),
 );
+const loadCodexView = () => import("./views/CodexView");
 const CodexView = lazy(() =>
-  import("./views/CodexView").then((module) => ({ default: module.CodexView })),
+  loadCodexView().then((module) => ({ default: module.CodexView })),
 );
+const loadReferenceView = () => import("./views/ReferenceView");
 const ReferenceView = lazy(() =>
-  import("./views/ReferenceView").then((module) => ({
+  loadReferenceView().then((module) => ({
     default: module.ReferenceView,
   })),
 );
@@ -262,6 +270,15 @@ export default function WorkspaceApp({
     if (tab === "tables") setHasOpenedTables(true);
   }, [tab]);
 
+  // Preload the active route chunk in parallel with initial hero fetching
+  // instead of waiting for listCharacters + loadCharacter to finish first.
+  useEffect(() => {
+    if (HERO_TABS.includes(tab as HeroTab)) void loadSheetView();
+    else if (tab === "codex") void loadCodexView();
+    else if (tab === "reference" || tab === "catalog" || tab === "glossary") void loadReferenceView();
+    else if (tab === "tables") void loadTablesView();
+  }, [tab]);
+
   /* ---------- Тема оформления ---------- */
 
   const activeTheme = useMemo<AppTheme>(
@@ -283,10 +300,74 @@ export default function WorkspaceApp({
     () => (character ? deriveStats(character) : null),
     [character],
   );
+  const goTo = useCallback((next: string) => setTab(next), [setTab]);
+  const dismissToast = useCallback(
+    (id: number) => setToasts((prev) => prev.filter((toast) => toast.id !== id)),
+    [],
+  );
+  const toggleRollOpen = useCallback(() => setRollOpen((open) => !open), []);
+  const closeRollOpen = useCallback(() => setRollOpen(false), []);
+  const contextValue = useMemo(
+    () =>
+      character && derived
+        ? {
+            character,
+            derived,
+            update,
+            patch,
+            performGameAction,
+            undoGameAction,
+            gameHistory,
+            saveStatus,
+            saveError,
+            notify,
+            goTo,
+          }
+        : null,
+    [
+      character,
+      derived,
+      update,
+      patch,
+      performGameAction,
+      undoGameAction,
+      gameHistory,
+      saveStatus,
+      saveError,
+      notify,
+      goTo,
+    ],
+  );
+  const tableSheetGoTo = useCallback((next: string) => {
+    if (!isHeroTab(next)) return;
+    setTableSheet((current) => current && { ...current, tab: next });
+    document.querySelector(".table-hero-sheet-modal > .modal-body")?.scrollTo({ top: 0 });
+  }, []);
+  const tableSheetContextValue = useMemo(
+    () => (contextValue ? { ...contextValue, goTo: tableSheetGoTo } : null),
+    [contextValue, tableSheetGoTo],
+  );
+  const sheetTools = useMemo(
+    () => (
+      <Suspense fallback={null}>
+        <HistoryDialog />
+        <RollDialog
+          open={rollOpen}
+          onToggle={toggleRollOpen}
+          onClose={closeRollOpen}
+          onRoll={performRoll}
+          lastRoll={lastRoll}
+          log={rollLog}
+        />
+      </Suspense>
+    ),
+    [rollOpen, toggleRollOpen, closeRollOpen, performRoll, lastRoll, rollLog],
+  );
   const isLibrary = ["codex", "reference", "catalog", "glossary"].includes(tab);
-  const exportActiveHero = character
-    ? () => void handleExport(character.id)
-    : undefined;
+  const exportActiveHero = useMemo(
+    () => (character ? () => void handleExport(character.id) : undefined),
+    [character?.id, handleExport],
+  );
 
   /* ---------- Рендер ---------- */
 
@@ -324,40 +405,12 @@ export default function WorkspaceApp({
         </main>
         <Toasts
           toasts={toasts}
-          onDismiss={(id) =>
-            setToasts((prev) => prev.filter((toast) => toast.id !== id))
-          }
+          onDismiss={dismissToast}
         />
       </>
     );
   }
 
-  const contextValue =
-    character && derived
-      ? {
-          character,
-          derived,
-          update,
-          patch,
-          performGameAction,
-          undoGameAction,
-          gameHistory,
-          saveStatus,
-          saveError,
-          notify,
-          goTo: (next: string) => setTab(next),
-        }
-      : null;
-
-  const sheetTools = (
-    <Suspense fallback={null}>
-      <HistoryDialog />
-      <RollDialog open={rollOpen}
-        onToggle={() => setRollOpen(open => !open)}
-        onClose={() => setRollOpen(false)}
-        onRoll={performRoll} lastRoll={lastRoll} log={rollLog} />
-    </Suspense>
-  );
   const persistenceControls = <>
     <PersistenceStatus state={persistence} retry={retryPersistence}
       resolve={resolveConflict} download={downloadRecovery} allowSignOut={allowSignOutWithPending} />
@@ -496,13 +549,9 @@ export default function WorkspaceApp({
       {openTableSheet && (
         <Modal open title={t("Лист героя", "Character sheet")} className="table-hero-sheet-modal" onClose={closeTableHero}>
           {persistenceControls}
-          {contextValue?.character.id === openTableSheet.heroId && !changingCharacter ? (
+          {tableSheetContextValue?.character.id === openTableSheet.heroId && !changingCharacter ? (
             <ViewErrorBoundary onExport={() => void handleExport(openTableSheet.heroId)}>
-              <AppContext.Provider value={{ ...contextValue, goTo: next => {
-                if (!isHeroTab(next)) return;
-                setTableSheet(current => current && { ...current, tab: next });
-                document.querySelector(".table-hero-sheet-modal > .modal-body")?.scrollTo({ top: 0 });
-              } }}>
+              <AppContext.Provider value={tableSheetContextValue}>
                 <Suspense fallback={<LoadingScreen label={t("Загрузка листа", "Loading the sheet")} />}>
                   <SheetView tab={openTableSheet.tab} tools={openTableSheet.tab === "sheet" ? sheetTools : null}
                     onDevelopmentDirtyChange={trackTableSheetDraft} />
@@ -515,9 +564,7 @@ export default function WorkspaceApp({
 
       <Toasts
         toasts={toasts}
-        onDismiss={(id) =>
-          setToasts((prev) => prev.filter((toast) => toast.id !== id))
-        }
+        onDismiss={dismissToast}
       />
     </>
   );

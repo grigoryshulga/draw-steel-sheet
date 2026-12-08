@@ -575,7 +575,7 @@ export function ClassLandingView({
         )}
         <div className="class-hero">
           <img
-            src={`/art/classes/heroes/${CLASS_HEROES[slug]?.file ?? slug}.png`}
+            src={`/art/delivery/classes/heroes/${CLASS_HEROES[slug]?.file ?? slug}.webp`}
             alt={`${t("Арт класса", "Class artwork")}: ${readerLabel(landing.name, language)}`}
             loading="lazy"
             decoding="async"

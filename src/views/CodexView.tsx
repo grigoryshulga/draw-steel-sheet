@@ -1,6 +1,6 @@
 import { Icon } from "../components/Icons";
 import { useMediaQuery } from "../lib/hooks";
-import { lazy, Suspense, useDeferredValue, useEffect, useMemo, useRef, useState } from "react";
+import { lazy, memo, Suspense, useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from "react";
 import { LibraryHeader } from "../components/LibraryHeader";
 import { READING_CATALOG } from "../rules/consumer-reading";
 import { catalogLink, readCodexLocation } from "../lib/codex";
@@ -34,7 +34,7 @@ import {
   type RuleSearchOptions,
 } from "../rules/search";
 import { RuleArticleContent } from "../components/rules/RuleArticle";
-import { ArticleLanguageScope, useArticleLanguage, useLocale } from "../i18n/locale";
+import { ArticleLanguageScope, useArticleLanguage, useLocale, type Locale } from "../i18n/locale";
 import { ArticleLanguageSwitch } from "../components/LanguageSwitch";
 import { englishArticleHeadings } from "../components/rules/reader-headings";
 import { readerLabel } from "../components/rules/reader-labels";
@@ -47,6 +47,65 @@ const ArticleCatalogActions = lazy(() =>
 );
 
 const ROMAN = ["I", "II", "III", "IV", "V", "VI", "VII", "VIII", "IX", "X"];
+const EMPTY_HEADINGS: RuleIndexEntry["headings"] = [];
+
+const articleById = new Map<string, RuleIndexEntry>();
+const articlesByChapter = new Map<string, RuleIndexEntry[]>();
+const groupsByChapter = new Map<
+  string,
+  { group: string; entries: RuleIndexEntry[] }[]
+>();
+const sectionsByChapter = new Map<string, string[]>();
+const articlesByChapterGroup = new Map<string, RuleIndexEntry[]>();
+const articleIdsByTitle = new Map<string, string[]>();
+
+for (const item of ruleIndex) {
+  articleById.set(item.id, item);
+
+  let chapterList = articlesByChapter.get(item.chapter);
+  if (!chapterList) {
+    chapterList = [];
+    articlesByChapter.set(item.chapter, chapterList);
+  }
+  chapterList.push(item);
+
+  const chapterGroupKey = `${item.chapter}\0${item.group}`;
+  let groupEntries = articlesByChapterGroup.get(chapterGroupKey);
+  if (!groupEntries) {
+    groupEntries = [];
+    articlesByChapterGroup.set(chapterGroupKey, groupEntries);
+
+    let chapterGroups = groupsByChapter.get(item.chapter);
+    if (!chapterGroups) {
+      chapterGroups = [];
+      groupsByChapter.set(item.chapter, chapterGroups);
+    }
+    chapterGroups.push({ group: item.group, entries: groupEntries });
+
+    if (item.group) {
+      let sectionList = sectionsByChapter.get(item.chapter);
+      if (!sectionList) {
+        sectionList = [];
+        sectionsByChapter.set(item.chapter, sectionList);
+      }
+      sectionList.push(item.group);
+    }
+  }
+  groupEntries.push(item);
+
+  const titleIds = articleIdsByTitle.get(item.title);
+  if (titleIds) titleIds.push(item.id);
+  else articleIdsByTitle.set(item.title, [item.id]);
+}
+
+const classLandingById = new Map(
+  classLandings.map((landing) => [landing.classId, landing]),
+);
+const PROJECT_ARTICLE_IDS = new Set(
+  READING_CATALOG.filter((item) => item.kind === "project").map(
+    (item) => item.articleId,
+  ),
+);
 
 /** Карточка результата поиска или закладки: статья либо лендинг класса. */
 type ResultEntry = Pick<RuleIndexEntry, "id" | "title" | "chapter"> & {
@@ -54,8 +113,200 @@ type ResultEntry = Pick<RuleIndexEntry, "id" | "title" | "chapter"> & {
 };
 
 function articleTitle(articleId: string): string {
-  return ruleIndex.find((entry) => entry.id === articleId)?.title ?? articleId;
+  return articleById.get(articleId)?.title ?? articleId;
 }
+
+const CodexChapterTree = memo(function CodexChapterTree({
+  chapter,
+  group,
+  entryId,
+  hidden,
+  locale,
+  t,
+  displayTitle,
+  displayGroup,
+  onBrowseRoot,
+  onCloseChapters,
+}: {
+  chapter: string;
+  group: string;
+  entryId: string;
+  hidden: boolean;
+  locale: Locale;
+  t: (ru: string, en: string) => string;
+  displayTitle: (id: string, fallback: string) => string;
+  displayGroup: (name: string) => string;
+  onBrowseRoot: () => void;
+  onCloseChapters: () => void;
+}) {
+  return (
+    <nav
+      id="codex-chapter-tree"
+      aria-label={t("Оглавление", "Contents")}
+      hidden={hidden}
+      onClick={(event) => {
+        if (!(event.target as HTMLElement).closest("a")) return;
+        onCloseChapters();
+        window.setTimeout(
+          () =>
+            document
+              .querySelector<HTMLElement>(".codex-main")
+              ?.focus({ preventScroll: true }),
+          0,
+        );
+      }}
+    >
+      <a
+        className={!chapter && !entryId ? "is-active" : ""}
+        href={catalogLink()}
+        onClick={onBrowseRoot}
+      >
+        {t("Оглавление", "Contents")}
+      </a>
+      {readingParts.map((part, partIndex) => (
+        <div className="codex-part" key={part.id}>
+          <p className="codex-part-title">
+            <span className="codex-part-number" aria-hidden="true">
+              {ROMAN[partIndex] ?? partIndex + 1}
+            </span>
+            {readerLabel(part.title, locale)}
+          </p>
+          {part.chapters.map((c) => {
+            const chapterGroups = groupsByChapter.get(c) ?? [];
+            return (
+              <details key={c} open={chapter === c} className="codex-tree-chapter">
+                <summary>
+                  {bookChapterNumber(c)}. {readerLabel(c.replace(/^\d+\.\s*/, ""), locale)}
+                </summary>
+                <div className="codex-tree-children">
+                  {chapterGroups.map(({ group: g, entries }) => {
+                    const links = entries.map((article) => (
+                      <a
+                        key={article.id}
+                        href={codexArticleHref(article.id)}
+                        aria-current={entryId === article.id ? "page" : undefined}
+                      >
+                        {displayTitle(article.id, article.title)}
+                      </a>
+                    ));
+                    return g && chapterGroups.length > 1 ? (
+                      <details key={g} open={chapter === c && group === g}>
+                        <summary>{displayGroup(g)}</summary>
+                        <div className="codex-tree-children">{links}</div>
+                      </details>
+                    ) : (
+                      links
+                    );
+                  })}
+                </div>
+              </details>
+            );
+          })}
+          {part.extras.map((extra) => (
+            <details key={extra.id} open={extra.articleIds.includes(entryId)}>
+              <summary>{readerLabel(extra.title, locale)}</summary>
+              <div className="codex-tree-children">
+                {extra.articleIds.map((id) => (
+                  <a
+                    key={id}
+                    href={codexArticleHref(id)}
+                    aria-current={entryId === id ? "page" : undefined}
+                  >
+                    {displayTitle(id, articleTitle(id))}
+                  </a>
+                ))}
+              </div>
+            </details>
+          ))}
+        </div>
+      ))}
+      <a className="codex-nav-reference" href="#/reference/">
+        {t("Справочник: классы, каталоги, глоссарий", "Reference: classes, catalogs, glossary")}{" "}
+        <Icon name="arrow-right" size={16} />
+      </a>
+    </nav>
+  );
+});
+
+const CodexPartCollections = memo(function CodexPartCollections({
+  locale,
+  t,
+  displayTitle,
+  displayGroup,
+}: {
+  locale: Locale;
+  t: (ru: string, en: string) => string;
+  displayTitle: (id: string, fallback: string) => string;
+  displayGroup: (name: string) => string;
+}) {
+  return (
+    <>
+      {readingParts.map((part, partIndex) => (
+        <section className="codex-part-collection" key={part.id}>
+          <div className="codex-part-head">
+            <span className="eyebrow">
+              {t("Часть", "Part")} {ROMAN[partIndex] ?? partIndex + 1}
+            </span>
+            <h2>{readerLabel(part.title, locale)}</h2>
+          </div>
+          <div className="codex-collections">
+            {part.chapters.map((name) => {
+              const entries = articlesByChapter.get(name) ?? [];
+              const sections = sectionsByChapter.get(name) ?? [];
+              return (
+                <section className="codex-collection" key={name}>
+                  <span className="eyebrow">
+                    {t("Глава", "Chapter")} {String(bookChapterNumber(name)).padStart(2, "0")}
+                  </span>
+                  <h3>
+                    <a href={catalogLink(name)}>
+                      {readerLabel(name.replace(/^\d+\.\s*/, ""), locale)}
+                    </a>
+                  </h3>
+                  {sections.length ? (
+                    <nav className="codex-section-links" aria-label={name}>
+                      {sections.slice(0, 3).map((section) => {
+                        const label = displayGroup(section);
+                        return (
+                          <a key={label} href={catalogLink(name, section)}>
+                            {label}
+                          </a>
+                        );
+                      })}
+                    </nav>
+                  ) : (
+                    <p>
+                      {entries
+                        .slice(0, 3)
+                        .map((article) => displayTitle(article.id, article.title))
+                        .join(" · ")}
+                    </p>
+                  )}
+                </section>
+              );
+            })}
+            {part.extras.map((extra) => (
+              <section className="codex-collection" key={extra.id}>
+                <span className="eyebrow">{t("Подборка", "Collection")}</span>
+                <h3>
+                  <a href={codexArticleHref(extra.articleIds[0])}>
+                    {readerLabel(extra.title, locale)}
+                  </a>
+                </h3>
+                <p>
+                  {extra.articleIds
+                    .slice(0, 3)
+                    .map((id) => displayTitle(id, articleTitle(id)))
+                    .join(" · ")}
+                </p>
+              </section>
+            ))}
+          </div>
+        </section>
+      ))}
+    </>
+  );
+});
 
 interface LoadedArticle {
   article: RuleArticle;
@@ -82,11 +333,25 @@ export function CodexView() {
   const { locale, t } = useLocale();
   const [englishTitles, setEnglishTitles] = useState<Record<string, string>>({});
   useEffect(() => { if (locale === "en") loadEnglishArticleTitles().then(setEnglishTitles).catch(() => {}); }, [locale]);
-  const displayTitle = (id: string, fallback: string) => locale === "en" ? englishTitles[id] || fallback : fallback;
-  const displayGroup = (name: string) => {
-    const matching = ruleIndex.find(item => item.title === name && englishTitles[item.id]);
-    return matching && locale === "en" ? englishTitles[matching.id] : readerLabel(name, locale);
-  };
+  const displayTitle = useCallback(
+    (id: string, fallback: string) =>
+      locale === "en" ? englishTitles[id] || fallback : fallback,
+    [locale, englishTitles],
+  );
+  const displayGroup = useCallback(
+    (name: string) => {
+      if (locale === "en") {
+        const ids = articleIdsByTitle.get(name);
+        if (ids) {
+          for (const id of ids) {
+            if (englishTitles[id]) return englishTitles[id];
+          }
+        }
+      }
+      return readerLabel(name, locale);
+    },
+    [locale, englishTitles],
+  );
   const compact = useMediaQuery("(max-width: 850px)");
   const [chaptersOpen, setChaptersOpen] = useState(false);
   const [location, setLocation] = useState(readCodexLocation);
@@ -119,38 +384,64 @@ export function CodexView() {
   const missingArticle = Boolean(location.articleId) && !entry;
   const chapter = entry?.chapter || location.chapter;
   const group = entry?.group || location.group;
-  const siblings = entry
-    ? ruleIndex.filter(
-        (item) => item.chapter === entry.chapter && item.group === entry.group,
-      )
-    : [];
-  const position = entry
-    ? siblings.findIndex((item) => item.id === entry.id)
-    : -1;
-  const russianHeadings = entry?.headings ?? [];
+  const siblings = useMemo(
+    () =>
+      entry
+        ? (articlesByChapterGroup.get(`${entry.chapter}\0${entry.group}`) ?? [])
+        : [],
+    [entry],
+  );
+  const position = useMemo(
+    () => (entry ? siblings.findIndex((item) => item.id === entry.id) : -1),
+    [entry, siblings],
+  );
+  const russianHeadings = entry?.headings ?? EMPTY_HEADINGS;
   const loaded =
     content.status === "ready" && content.entryId === entryId
       ? content.data
       : undefined;
-  const articleEnglishAvailable = Boolean(loaded && (loaded.article.englishEdition || loaded.article.originalDescription?.trim() || Object.values(loaded.entities).some(entity => entity.originalDescription?.trim())));
+  const articleEnglishAvailable = useMemo(
+    () =>
+      Boolean(
+        loaded &&
+          (loaded.article.englishEdition ||
+            loaded.article.originalDescription?.trim() ||
+            Object.values(loaded.entities).some((entity) =>
+              entity.originalDescription?.trim(),
+            )),
+      ),
+    [loaded],
+  );
   const { language: articleLanguage, setLanguage: setArticleLanguage } = useArticleLanguage(entryId, articleEnglishAvailable);
-  const headings = articleLanguage === "en" && loaded ? englishArticleHeadings(loaded.article, loaded.entities) : russianHeadings;
+  const headings = useMemo(
+    () =>
+      articleLanguage === "en" && loaded
+        ? englishArticleHeadings(loaded.article, loaded.entities)
+        : russianHeadings,
+    [articleLanguage, loaded, russianHeadings],
+  );
   const failure =
     content.status === "error" && content.entryId === entryId
       ? content
       : undefined;
   const loading = Boolean(entry) && !loaded && !failure;
   const { recentIds, clearHistory } = useReadingHistory(loaded ? entryId : undefined);
-  const recentEntries = recentIds.flatMap((id) => {
-    const article = ruleIndex.find((item) => item.id === id);
-    return article ? [article] : [];
-  });
+  const recentEntries = useMemo(
+    () =>
+      recentIds.flatMap((id) => {
+        const article = articleById.get(id);
+        return article ? [article] : [];
+      }),
+    [recentIds],
+  );
 
-  const browse = (c = "", g = "") => {
+  const browse = useCallback((c = "", g = "") => {
     setQuery("");
     setOnlyBookmarks(false);
     window.location.hash = catalogLink(c, g);
-  };
+  }, []);
+  const browseRoot = useCallback(() => browse(), [browse]);
+  const closeChapters = useCallback(() => setChaptersOpen(false), []);
   useEffect(() => {
     if (!needle || searchCorpus) return;
     const token = sequencer.current.begin();
@@ -191,9 +482,9 @@ export function CodexView() {
     () =>
       onlyBookmarks
         ? bookmarks.flatMap((id) => {
-            const article = ruleIndex.find((a) => a.id === id);
+            const article = articleById.get(id);
             if (article) return [article];
-            const landing = classLandings.find((l) => l.classId === id);
+            const landing = classLandingById.get(id);
             return landing
               ? [{ id, title: landing.name, chapter: "Справочник · Классы" }]
               : [];
@@ -201,13 +492,33 @@ export function CodexView() {
         : [],
     [onlyBookmarks, bookmarks],
   );
-  const resultEntries = needle
-    ? [...searchMatches.map((match) => match.entry), ...ruleIndex.filter((item) =>
-        locale === "en" && englishTitles[item.id] && normalizeSearchText(englishTitles[item.id]).includes(needle)
-        && (!chapter || item.chapter === chapter) && (!group || item.group === group)
-        && (!onlyBookmarks || bookmarks.includes(item.id))
-        && !searchMatches.some((match) => match.entry.id === item.id))]
-    : bookmarkEntries;
+  const resultEntries = useMemo<ResultEntry[]>(() => {
+    if (!needle) return bookmarkEntries;
+    const matched = searchMatches.map((match) => match.entry);
+    if (locale !== "en") return matched;
+    const matchedIds = new Set(matched.map((item) => item.id));
+    const bookmarkSet = onlyBookmarks ? new Set(bookmarks) : null;
+    const extra = ruleIndex.filter(
+      (item) =>
+        englishTitles[item.id] &&
+        normalizeSearchText(englishTitles[item.id]).includes(needle) &&
+        (!chapter || item.chapter === chapter) &&
+        (!group || item.group === group) &&
+        (!bookmarkSet || bookmarkSet.has(item.id)) &&
+        !matchedIds.has(item.id),
+    );
+    return extra.length ? [...matched, ...extra] : matched;
+  }, [
+    needle,
+    bookmarkEntries,
+    searchMatches,
+    locale,
+    englishTitles,
+    chapter,
+    group,
+    onlyBookmarks,
+    bookmarks,
+  ]);
   const excerptById = useMemo(
     () =>
       new Map(searchMatches.map((match) => [match.entry.id, match.excerpt])),
@@ -277,15 +588,24 @@ export function CodexView() {
 
   const creatureSheet = entry?.director?.recordType === 'statblock'
     && ['monsters', 'retainers'].includes(entry.director.section);
-  const bookmarkAction = entry && <Button
-    size="sm"
-    icon="bookmark"
-    iconOnly
-    aria-label={bookmarks.includes(entry.id) ? t("Удалить закладку", "Remove bookmark") : t("Добавить закладку", "Add bookmark")}
-    variant={bookmarks.includes(entry.id) ? "soft" : "ghost"}
-    aria-pressed={bookmarks.includes(entry.id)}
-    onClick={() => toggleBookmark(entry.id)}
-  >{bookmarks.includes(entry.id) ? t("В закладках", "Bookmarked") : t("В закладки", "Bookmark")}</Button>;
+  const isBookmarked = Boolean(entryId && bookmarks.includes(entryId));
+  const bookmarkAction = useMemo(
+    () =>
+      entryId ? (
+        <Button
+          size="sm"
+          icon="bookmark"
+          iconOnly
+          aria-label={isBookmarked ? t("Удалить закладку", "Remove bookmark") : t("Добавить закладку", "Add bookmark")}
+          variant={isBookmarked ? "soft" : "ghost"}
+          aria-pressed={isBookmarked}
+          onClick={() => toggleBookmark(entryId)}
+        >
+          {isBookmarked ? t("В закладках", "Bookmarked") : t("В закладки", "Bookmark")}
+        </Button>
+      ) : undefined,
+    [entryId, isBookmarked, t, toggleBookmark],
+  );
 
   return (
     <ArticleLanguageScope language={articleLanguage}>
@@ -324,94 +644,18 @@ export function CodexView() {
             </Button>
           </div>
           {compact && <Button size="sm" variant="ghost" aria-expanded={chaptersOpen} aria-controls="codex-chapter-tree" onClick={() => setChaptersOpen(!chaptersOpen)}>{chaptersOpen ? t("Свернуть главы", "Collapse chapters") : t("Все главы и разделы", "All chapters and sections")}</Button>}
-          <nav id="codex-chapter-tree" aria-label={t("Оглавление", "Contents")} hidden={compact && !chaptersOpen} onClick={(event) => {
-            if (!(event.target as HTMLElement).closest("a")) return;
-            setChaptersOpen(false);
-            window.setTimeout(() => document.querySelector<HTMLElement>(".codex-main")?.focus({ preventScroll: true }), 0);
-          }}>
-            <a
-              className={!chapter && !entry ? "is-active" : ""}
-              href={catalogLink()}
-              onClick={() => browse()}
-            >
-              {t("Оглавление", "Contents")}
-            </a>
-            {readingParts.map((part, partIndex) => (
-              <div className="codex-part" key={part.id}>
-                <p className="codex-part-title">
-                  <span className="codex-part-number" aria-hidden="true">
-                    {ROMAN[partIndex] ?? partIndex + 1}
-                  </span>
-                  {readerLabel(part.title, locale)}
-                </p>
-                {part.chapters.map((c) => (
-                  <details key={c} open={chapter === c} className="codex-tree-chapter">
-                    <summary>{bookChapterNumber(c)}. {readerLabel(c.replace(/^\d+\.\s*/, ""), locale)}</summary>
-                    <div className="codex-tree-children">
-                      {[
-                        ...new Set(
-                          ruleIndex
-                            .filter((article) => article.chapter === c)
-                            .map((article) => article.group),
-                        ),
-                      ].map((g, _index, groups) => {
-                        const entries = ruleIndex.filter(
-                          (article) =>
-                            article.chapter === c && article.group === g,
-                        );
-                        const links = entries.map((article) => (
-                          <a
-                            key={article.id}
-                            href={codexArticleHref(article.id)}
-                            aria-current={
-                              entry?.id === article.id ? "page" : undefined
-                            }
-                          >
-                            {displayTitle(article.id, article.title)}
-                          </a>
-                        ));
-                        return g && groups.length > 1 ? (
-                          <details
-                            key={g}
-                            open={chapter === c && group === g}
-                          >
-                            <summary>{displayGroup(g)}</summary>
-                            <div className="codex-tree-children">
-                              {links}
-                            </div>
-                          </details>
-                        ) : (
-                          links
-                        );
-                      })}
-                    </div>
-                  </details>
-                ))}
-                {part.extras.map((extra) => (
-                  <details
-                    key={extra.id}
-                    open={extra.articleIds.includes(entryId)}
-                  >
-                    <summary>{readerLabel(extra.title, locale)}</summary>
-                    <div className="codex-tree-children">
-                      {extra.articleIds.map((id) => (
-                        <a
-                          key={id}
-                          href={codexArticleHref(id)}
-                          aria-current={entry?.id === id ? "page" : undefined}
-                        >
-                          {displayTitle(id, articleTitle(id))}
-                        </a>
-                      ))}
-                    </div>
-                  </details>
-                ))}
-              </div>
-            ))}
-            <a className="codex-nav-reference" href="#/reference/">
-              {t("Справочник: классы, каталоги, глоссарий", "Reference: classes, catalogs, glossary")} <Icon name="arrow-right" size={16} />
-            </a>
-          </nav>
+          <CodexChapterTree
+            chapter={chapter}
+            group={group}
+            entryId={entryId}
+            hidden={compact && !chaptersOpen}
+            locale={locale}
+            t={t}
+            displayTitle={displayTitle}
+            displayGroup={displayGroup}
+            onBrowseRoot={browseRoot}
+            onCloseChapters={closeChapters}
+          />
           <a
             className="codex-source muted small"
             href="https://github.com/grigoryshulga/drawsteel-ru"
@@ -488,7 +732,7 @@ export function CodexView() {
                     ))}
                   </section>
                 )}
-                {READING_CATALOG.some((item) => item.articleId === entry.id && item.kind === "project") && (
+                {PROJECT_ARTICLE_IDS.has(entry.id) && (
                   <Suspense fallback={null}>
                     <ArticleCatalogActions articleId={entry.id} />
                   </Suspense>
@@ -685,83 +929,12 @@ export function CodexView() {
                     </span>
                     <Icon name="arrow-right" size={16} />
                   </a>
-                  {readingParts.map((part, partIndex) => (
-                    <section
-                      className="codex-part-collection"
-                      key={part.id}
-                    >
-                      <div className="codex-part-head">
-                        <span className="eyebrow">
-                          {t("Часть", "Part")} {ROMAN[partIndex] ?? partIndex + 1}
-                        </span>
-                        <h2>{readerLabel(part.title, locale)}</h2>
-                      </div>
-                      <div className="codex-collections">
-                        {part.chapters.map((name) => {
-                          const entries = ruleIndex.filter(
-                            (article) => article.chapter === name,
-                          );
-                          const sections = [
-                            ...new Set(
-                              entries
-                                .map((article) => article.group)
-                                .filter(Boolean),
-                            ),
-                          ];
-                          return (
-                            <section className="codex-collection" key={name}>
-                              <span className="eyebrow">
-                                {t("Глава", "Chapter")} {String(bookChapterNumber(name)).padStart(2, "0")}
-                              </span>
-                              <h3>
-                                <a href={catalogLink(name)}>
-                                  {readerLabel(name.replace(/^\d+\.\s*/, ""), locale)}
-                                </a>
-                              </h3>
-                              {sections.length ? (
-                                <nav
-                                  className="codex-section-links"
-                                  aria-label={name}
-                                >
-                                  {sections.slice(0, 3).map((section) => (
-                                    <a
-                                      key={displayGroup(section)}
-                                      href={catalogLink(name, section)}
-                                    >
-                                      {displayGroup(section)}
-                                    </a>
-                                  ))}
-                                </nav>
-                              ) : (
-                                <p>
-                                  {entries
-                                    .slice(0, 3)
-                                    .map((article) => displayTitle(article.id, article.title))
-                                    .join(" · ")}
-                                </p>
-                              )}
-                            </section>
-                          );
-                        })}
-                        {part.extras.map((extra) => (
-                          <section className="codex-collection" key={extra.id}>
-                            <span className="eyebrow">{t("Подборка", "Collection")}</span>
-                            <h3>
-                              <a href={codexArticleHref(extra.articleIds[0])}>
-                                {readerLabel(extra.title, locale)}
-                              </a>
-                            </h3>
-                            <p>
-                              {extra.articleIds
-                                .slice(0, 3)
-                                .map((id) => displayTitle(id, articleTitle(id)))
-                                .join(" · ")}
-                            </p>
-                          </section>
-                        ))}
-                      </div>
-                    </section>
-                  ))}
+                  <CodexPartCollections
+                    locale={locale}
+                    t={t}
+                    displayTitle={displayTitle}
+                    displayGroup={displayGroup}
+                  />
                 </>
               )}
               {(needle || onlyBookmarks) && resultEntries.length > 0 && !searchPending && (

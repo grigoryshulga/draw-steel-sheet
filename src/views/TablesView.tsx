@@ -2,14 +2,12 @@ import { storageMessage } from "../i18n/storage-messages";
 import { useLocale } from "../i18n/locale";
 import { Activity, lazy, Suspense, useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { MarkdownEditor } from "../components/MarkdownEditor";
 import { MarkdownPreview } from "../components/MarkdownPreview";
 import { Button, Card } from "../components/ui";
 import type { IconName } from "../components/Icons";
 import { CardDetailModal } from "../components/CardDetailModal";
 import { Toasts } from "../components/Toasts";
 import { SaveIndicator } from "../components/SaveIndicator";
-import { TableLibrary } from "./tables/TableLibrary";
 import { SceneList } from "./tables/SceneList";
 import { LoadingScreen } from "../components/Topbar";
 import type { CharacterSummary } from "../types";
@@ -26,12 +24,6 @@ import type {
 } from "../lib/tables/types";
 import { useStorageScope } from "../state/StorageScope";
 import type { useTables } from "../state/useTables";
-import { TableMemberSettings } from "./tables/TableMembers";
-import { TableItems } from "./tables/TableItems";
-import { TableJournal } from "./tables/TableJournal";
-import { SceneEditor } from "./tables/SceneEditor";
-import { SceneTracker } from "./tables/SceneTracker";
-import { BoardMonsterCards } from "./tables/BoardMonsterCards";
 import "./tables/Tables.css";
 
 const tablePanels = (t: (ru: string, en: string) => string) => ({
@@ -47,6 +39,14 @@ const TableBoard = lazy(() => import("./tables/TableBoard").then(module => ({ de
 const SceneLayoutEditor = lazy(() => import("./tables/SceneLayoutEditor").then(module => ({ default: module.SceneLayoutEditor })));
 const TableReference = lazy(() => import("./tables/TableReference").then(module => ({ default: module.TableReference })));
 const TableCompanions = lazy(() => import("./tables/TableCompanions").then(module => ({ default: module.TableCompanions })));
+const MarkdownEditor = lazy(() => import("../components/MarkdownEditor").then(module => ({ default: module.MarkdownEditor })));
+const TableItems = lazy(() => import("./tables/TableItems").then(module => ({ default: module.TableItems })));
+const TableJournal = lazy(() => import("./tables/TableJournal").then(module => ({ default: module.TableJournal })));
+const SceneEditor = lazy(() => import("./tables/SceneEditor").then(module => ({ default: module.SceneEditor })));
+const SceneTracker = lazy(() => import("./tables/SceneTracker").then(module => ({ default: module.SceneTracker })));
+const TableLibrary = lazy(() => import("./tables/TableLibrary").then(module => ({ default: module.TableLibrary })));
+const TableMemberSettings = lazy(() => import("./tables/TableMembers").then(module => ({ default: module.TableMemberSettings })));
+const BoardMonsterCards = lazy(() => import("./tables/BoardMonsterCards").then(module => ({ default: module.BoardMonsterCards })));
 type Panel = keyof ReturnType<typeof tablePanels>;
 const sceneNames = (t: (ru: string, en: string) => string): Record<TableScene["kind"], string> => ({
   encounter: t("Бой", "Encounter"),
@@ -93,6 +93,7 @@ export function TablesView({
   const director = table?.ownerId === table?.actorId;
   const [lobbyAction, setLobbyAction] = useState<"create" | "join" | "invite" | null>(null);
   const [drawer, setDrawer] = useState<{ panel: Panel; open: boolean } | null>(null);
+  const [hasOpenedJournal, setHasOpenedJournal] = useState(false);
   const drawerId = useId();
   const rail = useRef<HTMLElement>(null);
   const drawerContent = useRef<HTMLDivElement>(null);
@@ -169,6 +170,7 @@ export function TablesView({
     setMaterial({ id: "", title: "", text: "", public: false });
     setMaterialEditing(false);
     setDrawer(null);
+    setHasOpenedJournal(false);
     setExitOpen(false);
     setSceneDropTarget(false);
   }, [table?.id]);
@@ -190,6 +192,11 @@ export function TablesView({
       }
     },
     [beforeCommand, send, state.setError],
+  );
+  const tableId = table?.id;
+  const tableCommand = useCallback(
+    (type: string, payload?: Record<string, unknown>) => command(type, payload, tableId),
+    [command, tableId],
   );
   useEffect(() => {
     if (
@@ -242,6 +249,7 @@ export function TablesView({
       setScene(null);
       setSceneDirty(false);
     }
+    if (next === "journal") setHasOpenedJournal(true);
     setDrawer({ panel: next, open: true });
   };
   const launchScene = async (target: SceneDrop, fromDrop = false) => {
@@ -452,15 +460,17 @@ export function TablesView({
               </Suspense>
             )}
             {panel === "items" && (
-              <TableItems
-                table={table}
-                templates={templates}
-                busy={busy}
-                command={command}
-                saveTemplate={saveTemplate}
-                refreshHero={refreshHero}
-                commandError={errorMessage}
-              />
+              <Suspense fallback={<p role="status">{t("Загрузка предметов…", "Loading items…")}</p>}>
+                <TableItems
+                  table={table}
+                  templates={templates}
+                  busy={busy}
+                  command={command}
+                  saveTemplate={saveTemplate}
+                  refreshHero={refreshHero}
+                  commandError={errorMessage}
+                />
+              </Suspense>
             )}
             {panel === "scenes" && (
               <section className={`table-scenes-layout${director && !scene && !selectedScene ? " has-library" : ""}`}>
@@ -530,7 +540,7 @@ export function TablesView({
                   </div>
                 )}
                 {scene ? (
-                  <>
+                  <Suspense fallback={<p role="status">{t("Загрузка редактора сцены…", "Loading scene editor…")}</p>}>
                     <SceneEditor
                       key={scene.id}
                       scene={scene}
@@ -561,7 +571,7 @@ export function TablesView({
                         }).catch((e) => state.setError(e.message))
                       }
                     />
-                  </>
+                  </Suspense>
                 ) : (
                   <>
                     {!selectedScene && (
@@ -599,39 +609,43 @@ export function TablesView({
                       />
                     )}
                     {table.scenes.find((s) => s.id === selectedScene) && (
-                      <SceneTracker
-                        scene={table.scenes.find(
-                          (s) => s.id === selectedScene,
-                        )!}
-                        director={director}
-                        showRoster={activeScene?.id !== selectedScene || activeScene.kind !== "encounter"}
-                        busy={busy || table.archived || state.needsRetry}
-                        combat={table.combat?.sceneId === selectedScene ? table.combat : undefined}
-                        table={activeScene?.id === selectedScene ? table : undefined}
-                        onCombat={activeScene?.id === selectedScene ? (type, payload) => void command(type, payload) : undefined}
-                        error={errorMessage}
-                        onChange={(s) =>
-                          void command("save-scene", { scene: s })
-                        }
-                      />
+                      <Suspense fallback={<p role="status">{t("Загрузка сцены…", "Loading scene…")}</p>}>
+                        <SceneTracker
+                          scene={table.scenes.find(
+                            (s) => s.id === selectedScene,
+                          )!}
+                          director={director}
+                          showRoster={activeScene?.id !== selectedScene || activeScene.kind !== "encounter"}
+                          busy={busy || table.archived || state.needsRetry}
+                          combat={table.combat?.sceneId === selectedScene ? table.combat : undefined}
+                          table={activeScene?.id === selectedScene ? table : undefined}
+                          onCombat={activeScene?.id === selectedScene ? (type, payload) => void command(type, payload) : undefined}
+                          error={errorMessage}
+                          onChange={(s) =>
+                            void command("save-scene", { scene: s })
+                          }
+                        />
+                      </Suspense>
                     )}
                   </>
                 )}
                 </div>
                 {director && !scene && !selectedScene && (
-                  <TableLibrary
-                    templates={templates}
-                    disabled={table.archived || busy || preparingDrop}
-                    onAdd={(t) => void openTemplate(t)}
-                    onStart={(t) => void launchScene({ kind: "template", id: t.id })}
-                    onDelete={async (template) => {
-                      if (!confirm(t("Удалить заготовку из личной библиотеки?", "Delete this template from your library?"))) return;
-                      try {
-                        await tableRepository.deleteTemplate(template.id);
-                        setTemplates((old) => old.filter((x) => x.id !== template.id));
-                      } catch (e) { state.setError((e as Error).message); }
-                    }}
-                  />
+                  <Suspense fallback={<p role="status">{t("Загрузка библиотеки…", "Loading library…")}</p>}>
+                    <TableLibrary
+                      templates={templates}
+                      disabled={table.archived || busy || preparingDrop}
+                      onAdd={(t) => void openTemplate(t)}
+                      onStart={(t) => void launchScene({ kind: "template", id: t.id })}
+                      onDelete={async (template) => {
+                        if (!confirm(t("Удалить заготовку из личной библиотеки?", "Delete this template from your library?"))) return;
+                        try {
+                          await tableRepository.deleteTemplate(template.id);
+                          setTemplates((old) => old.filter((x) => x.id !== template.id));
+                        } catch (e) { state.setError((e as Error).message); }
+                      }}
+                    />
+                  </Suspense>
                 )}
               </section>
             )}
@@ -713,15 +727,19 @@ export function TablesView({
                       </label>
                       <div className="field">
                         <span className="field-label">{t("Текст", "Text")}</span>
-                        <MarkdownEditor
-                          disabled={busy || table.archived}
-                          aria-label={t("Текст материала", "Handout text")}
-                          required
-                          value={material.text}
-                          onChange={(text) =>
-                            setMaterial({ ...material, text })
-                          }
-                        />
+                        {materialEditing && (
+                          <Suspense fallback={<p role="status">{t("Загрузка редактора…", "Loading editor…")}</p>}>
+                            <MarkdownEditor
+                              disabled={busy || table.archived}
+                              aria-label={t("Текст материала", "Handout text")}
+                              required
+                              value={material.text}
+                              onChange={(text) =>
+                                setMaterial({ ...material, text })
+                              }
+                            />
+                          </Suspense>
+                        )}
                       </div>
                       <label className="table-check">
                         <input
@@ -807,10 +825,14 @@ export function TablesView({
                 </CardDetailModal>
               </section>
             )}
-            <Activity mode={panel === "journal" ? "visible" : "hidden"}>
-              <TableJournal key={table.id} table={table} busy={busy || state.needsRetry || state.stale}
-                command={command} commandError={errorMessage} />
-            </Activity>
+            {(hasOpenedJournal || panel === "journal") && (
+              <Activity mode={panel === "journal" ? "visible" : "hidden"}>
+                <Suspense fallback={<p role="status">{t("Загрузка журнала…", "Loading journal…")}</p>}>
+                  <TableJournal key={table.id} table={table} busy={busy || state.needsRetry || state.stale}
+                    command={command} commandError={errorMessage} />
+                </Suspense>
+              </Activity>
+            )}
             {panel === "companions" && <Suspense fallback={<p role="status">{t("Загрузка спутников…", "Loading companions…")}</p>}>
               <TableCompanions key={table.id} table={table} busy={busy || state.needsRetry || state.stale}
                 command={command} commandError={errorMessage} />
@@ -818,15 +840,17 @@ export function TablesView({
             {panel === "settings" && (
               <section className="table-stack table-settings">
                 <h2>{t("Управление столом", "Table settings")}</h2>
-                <TableMemberSettings
-                  key={table.id}
-                  table={table}
-                  characters={characters}
-                  busy={busy}
-                  command={command}
-                  openHero={openHero}
-                  error={errorMessage}
-                />
+                <Suspense fallback={<p role="status">{t("Загрузка участников…", "Loading members…")}</p>}>
+                  <TableMemberSettings
+                    key={table.id}
+                    table={table}
+                    characters={characters}
+                    busy={busy}
+                    command={command}
+                    openHero={openHero}
+                    error={errorMessage}
+                  />
+                </Suspense>
                 {director ? (
                   <>
                     <Card>
@@ -995,16 +1019,18 @@ export function TablesView({
             <Suspense fallback={<p role="status">{t("Загрузка полотна…", "Loading the board…")}</p>}>
               <TableBoard key={table.id} table={table} busy={busy || preparingDrop} needsRetry={state.needsRetry}
                 openHero={openHero}
-                sceneHud={activeScene && <SceneTracker key={activeScene.id} scene={activeScene}
+                sceneHud={activeScene && <Suspense fallback={null}><SceneTracker key={activeScene.id} scene={activeScene}
                   director={director} live showRoster={false} error={errorMessage}
                   table={table} onCombat={(type, payload) => void command(type, payload)}
-                  busy={busy || table.archived || state.needsRetry} onChange={(s) => void command("save-scene", { scene: s })} />}
-                command={(type, payload) => command(type, payload, table.id)} />
+                  busy={busy || table.archived || state.needsRetry} onChange={(s) => void command("save-scene", { scene: s })} /></Suspense>}
+                command={tableCommand} />
             </Suspense>
             {activeScene && (
-              <BoardMonsterCards key={`roster-${activeScene.id}`} scene={activeScene} combat={table.combat}
-                director={director} busy={busy || table.archived || state.needsRetry} error={errorMessage}
-                command={(type, payload) => command(type, payload, table.id)} />
+              <Suspense fallback={null}>
+                <BoardMonsterCards key={`roster-${activeScene.id}`} scene={activeScene} combat={table.combat}
+                  director={director} busy={busy || table.archived || state.needsRetry} error={errorMessage}
+                  command={tableCommand} />
+              </Suspense>
             )}
           </div>
           {scene && <div className="table-draft-board" ref={setLayoutHost} />}

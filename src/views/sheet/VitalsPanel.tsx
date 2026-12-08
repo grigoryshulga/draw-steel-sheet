@@ -1,6 +1,6 @@
 import { useLocale } from "../../i18n/locale";
 import { Icon } from "../../components/Icons";
-import { useEffect, useState } from "react";
+import { memo, useEffect, useState } from "react";
 import { Panel, TextInput } from "../../components/ui";
 import { clamp, vitalStatus } from "../../lib/rules";
 import { characterStatBreakdown } from "../../lib/character-calculations";
@@ -10,7 +10,7 @@ import { DamageTraits } from "./DamageTraits";
 import { StatBreakdown } from "./StatBreakdown";
 
 /** Здоровье: выносливость, урон, восстановления и отдых. */
-export function VitalsPanel() {
+export const VitalsPanel = memo(function VitalsPanel() {
   const { t } = useLocale();
   const { character, derived, patch, performGameAction, readOnly } = useApp();
   const [maxDraft, setMaxDraft] = useState(String(character.stamina.max));
@@ -186,4 +186,4 @@ export function VitalsPanel() {
       {!readOnly && <HealthControls />}
     </Panel>
   );
-}
+});
