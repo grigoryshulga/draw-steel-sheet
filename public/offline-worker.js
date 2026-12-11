@@ -1,11 +1,12 @@
 /* Cache app assets only. Authenticated APIs and table snapshots never enter this cache. */
-const CACHE = "draw-steel-app-v3";
+const CACHE = "draw-steel-app-v4";
 const cacheable = url =>
   url.origin === self.location.origin &&
   !url.pathname.startsWith("/api/") &&
   /\.(?:js|css|woff2|json|png|svg|webp|avif)$/.test(url.pathname);
 const isHashedAsset = url =>
   /\/assets\/[^/]+-[A-Za-z0-9_-]{6,}\.[a-z0-9]+$/i.test(url.pathname);
+
 self.addEventListener("install", event => {
   event.waitUntil(
     caches
@@ -14,6 +15,7 @@ self.addEventListener("install", event => {
       .then(() => self.skipWaiting()),
   );
 });
+
 self.addEventListener("activate", event => {
   event.waitUntil(
     caches
@@ -22,6 +24,7 @@ self.addEventListener("activate", event => {
       .then(() => self.clients.claim()),
   );
 });
+
 self.addEventListener("message", event => {
   if (event.data?.type !== "CACHE_ASSETS" || !Array.isArray(event.data.urls)) return;
   event.waitUntil(
@@ -54,10 +57,13 @@ self.addEventListener("fetch", event => {
   if (request.mode === "navigate") {
     event.respondWith(
       fetch(request)
-        .then(response => {
+        .then(async response => {
           if (response.ok) {
             const copy = response.clone();
-            event.waitUntil(caches.open(CACHE).then(cache => cache.put("./index.html", copy)));
+            await caches
+              .open(CACHE)
+              .then(cache => cache.put("./index.html", copy))
+              .catch(() => undefined);
           }
           return response;
         })
@@ -72,24 +78,32 @@ self.addEventListener("fetch", event => {
           if (cached) return cached;
           const response = await fetch(request);
           if (response.ok) {
-            event.waitUntil(cache.put(request, response.clone()));
+            await cache.put(request, response.clone()).catch(() => undefined);
           }
           return response;
         }),
       );
     } else {
       // Stale-While-Revalidate for unhashed .json, images, and other static assets.
+      // Register waitUntil synchronously during dispatch; calling it after an await throws InvalidStateError.
+      let finishRevalidate;
+      const revalidateDone = new Promise(resolve => {
+        finishRevalidate = resolve;
+      });
+      event.waitUntil(revalidateDone);
       event.respondWith(
         caches.open(CACHE).then(async cache => {
           const cached = await cache.match(request);
-          const networkPromise = fetch(request).then(response => {
-            if (response.ok) {
-              void cache.put(request, response.clone());
-            }
-            return response;
-          });
+          const networkPromise = fetch(request)
+            .then(async response => {
+              if (response.ok) {
+                await cache.put(request, response.clone()).catch(() => undefined);
+              }
+              return response;
+            })
+            .finally(() => finishRevalidate());
           if (cached) {
-            event.waitUntil(networkPromise.catch(() => undefined));
+            networkPromise.catch(() => undefined);
             return cached;
           }
           return networkPromise;
