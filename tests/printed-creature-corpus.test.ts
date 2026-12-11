@@ -1,4 +1,4 @@
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it } from 'vitest';
@@ -17,7 +17,20 @@ import { ArticleLanguageScope } from '../src/i18n/locale';
 const read = (path: string) => JSON.parse(readFileSync(path, 'utf8'));
 const physical = ['monster', 'retainer'].flatMap(kind => walkJson(`content/rules/entities/${kind}`).map(read));
 const parser = unified().use(remarkParse).use(remarkGfm);
-const packFor = (id: string) => read(`src/generated/rules/articles/${id}.json`);
+const packFor = (id: string) => {
+  const pack = read(`src/generated/rules/articles/${id}.json`);
+  const article = pack.articles[0];
+  if (article?.director?.section === 'monsters' && article.director.recordType === 'statblock') {
+    const maliceFile = `src/generated/rules/malice/${article.director.groupSlug}.json`;
+    if (existsSync(maliceFile)) {
+      const refs = new Set(article.blocks.filter((b: any) => b.type === 'entity').map((b: any) => b.ref));
+      const have = new Set(pack.entities.map((e: any) => e.id));
+      const shared = read(maliceFile).entities.filter((e: any) => refs.has(e.id) && !have.has(e.id));
+      if (shared.length) return { ...pack, entities: [...pack.entities, ...shared] };
+    }
+  }
+  return pack;
+};
 
 // ReactMarkdown escapes literal HTML. The director transform has already
 // converted the supported line breaks into Markdown breaks.

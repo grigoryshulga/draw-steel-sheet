@@ -31,15 +31,21 @@ function normalize(value: string): string {
 
 let indexedLength = -1;
 let featuresByAncestry = new Map<string, GeneratedAncestryFeature[]>();
+let featuresById = new Map<string, GeneratedAncestryFeature>();
 
 function ensureIndex(): void {
   if (indexedLength === GENERATED_ANCESTRY_FEATURES.length) return;
   featuresByAncestry = new Map();
+  featuresById = new Map();
   for (const feature of GENERATED_ANCESTRY_FEATURES) {
     const key = normalize(feature.ancestryName);
     const records = featuresByAncestry.get(key);
     if (records) records.push(feature);
     else featuresByAncestry.set(key, [feature]);
+    if (!featuresById.has(feature.id)) featuresById.set(feature.id, feature);
+    if (feature.legacyId && !featuresById.has(feature.legacyId)) {
+      featuresById.set(feature.legacyId, feature);
+    }
   }
   indexedLength = GENERATED_ANCESTRY_FEATURES.length;
 }
@@ -56,10 +62,9 @@ export function ancestryFeatureRecords(
 export function ancestryFeatureById(
   id: string,
 ): GeneratedAncestryFeature | undefined {
+  ensureIndex();
   const canonical = canonicalAncestryFeatureId(id);
-  return GENERATED_ANCESTRY_FEATURES.find(
-    (feature) => feature.id === canonical || feature.legacyId === canonical,
-  );
+  return featuresById.get(canonical);
 }
 
 /** Запись по точному названию внутри происхождения. */

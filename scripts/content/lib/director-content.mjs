@@ -55,6 +55,17 @@ export function availableMaliceArticles(article, articles) {
   }).sort((a, b) => (a.director.level ?? 0) - (b.director.level ?? 0));
 }
 
+/** True when a monster statblock references a shared group Malice entity delivered via malice/<group>.json. */
+export function isAppendedMaliceRef(article, entity) {
+  return Boolean(
+    article?.director?.section === 'monsters'
+    && article.director.recordType === 'statblock'
+    && entity?.kind === 'monster-feature'
+    && entity.source?.articleId !== article.id
+    && entity.id.includes('malice'),
+  );
+}
+
 /** Delivery enrichments only: canonical translations and original fields remain untouched. */
 export function prepareDirectorContent(articles, entities) {
   const resolveLinks = createDirectorLinkResolver(articles, entities);

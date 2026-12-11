@@ -5,6 +5,7 @@ import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { createTablesStore, normalizeVisibility, projectHero, projectScene, projectTable } from '../server/tables-store.mjs';
 import { createStore } from '../server/store.mjs';
+import { openDatabase } from '../server/sqlite-db.mjs';
 import { DEMO_TABLE_ID, seedDemoTable } from '../scripts/seed-demo-table.mjs';
 import { duplicateScene } from '../src/lib/tables/scenes';
 import type { TableScene } from '../src/lib/tables/types';
@@ -193,10 +194,16 @@ describe('local Director tables', () => {
     await expect(store.command(t.id, command('save-scene', { scene: badCaptain }, t.revision))).rejects.toMatchObject({ status: 400 });
     expect((await store.read(t.id)).revision).toBe(1);
     await expect(store.read('../escape')).rejects.toMatchObject({ status: 400 });
-    await fs.writeFile(path.join(dataDir, 'tables.json'), '{broken');
-    await expect(store.list()).rejects.toMatchObject({ status: 500 });
-    await expect(create(store)).rejects.toMatchObject({ status: 500 });
-    expect(await fs.readFile(path.join(dataDir, 'tables.json'), 'utf8')).toBe('{broken');
+    const db = openDatabase(dataDir);
+    db.prepare('UPDATE tables SET data = ? WHERE id = ?').run('{broken', t.id);
+    await expect(store.read(t.id)).rejects.toMatchObject({ status: 500 });
+    const brokenDir = await fs.mkdtemp(path.join(os.tmpdir(), 'dss-tables-broken-'));
+    dirs.push(brokenDir);
+    await fs.writeFile(path.join(brokenDir, 'tables.json'), '{broken');
+    const brokenStore = createTablesStore({ dataDir: brokenDir });
+    await expect(brokenStore.list()).rejects.toMatchObject({ status: 500 });
+    await expect(create(brokenStore)).rejects.toMatchObject({ status: 500 });
+    expect(await fs.readFile(path.join(brokenDir, 'tables.json'), 'utf8')).toBe('{broken');
   });
   it.each(['join', 'attach-hero', 'transfer', 'create-trade', 'answer-offer', 'visibility'])('explicitly refuses multiplayer command %s locally', async type => {
     const { store } = await setup();

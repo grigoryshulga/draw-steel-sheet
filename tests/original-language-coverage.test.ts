@@ -40,7 +40,7 @@ it('delivers complete bounded originals for resource rules and aggregates', () =
 
 describe('delivered English article titles', () => {
   it('matches every delivered article title and omits missing originals', async () => {
-    const directory = 'src/generated/rules/packs';
+    const directory = 'src/generated/rules/articles';
     const articles: Article[] = readdirSync(directory)
       .filter((file) => file.endsWith('.json'))
       .flatMap((file) => JSON.parse(readFileSync(`${directory}/${file}`, 'utf8')).articles);
@@ -177,8 +177,11 @@ it('proves Monsters source coverage using the pinned full-text snapshot', () => 
   let verified = 0;
   for (const record of snapshot.records) {
     const file = `src/generated/rules/articles/${record.articleId}.json`;
-    const article = JSON.parse(readFileSync(file, 'utf8')).articles[0];
-    expect(normalize(article.originalDescription), record.articleId).toBe(normalize(record.markdown));
+    const pack = JSON.parse(readFileSync(file, 'utf8'));
+    const article = pack.articles[0];
+    const original = article.originalDescription
+      ?? pack.entities.find((entity: { source?: { articleId?: string }; originalDescription?: string }) => entity.source?.articleId === record.articleId)?.originalDescription;
+    expect(normalize(original), record.articleId).toBe(normalize(record.markdown));
     expect(article.originalCoverage.status).toBe('complete');
     verified++;
   }

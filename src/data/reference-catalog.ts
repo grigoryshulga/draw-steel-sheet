@@ -118,14 +118,19 @@ function directorEntries(section: 'monsters' | 'retainers' | 'terrain'): Catalog
   }).sort((a, b) => a.name.localeCompare(b.name, 'ru'));
 }
 
+const ARTICLE_TITLE_BY_ID = new Map(
+  codexIndex.map((entry) => [entry.id, entry.title] as const),
+);
+const REFERENCE_ITEMS_BY_SECTION = new Map(
+  referenceSections.map((section) => [section.id, section.items ?? []] as const),
+);
+
 function articleTitle(articleId: string): string {
-  return codexIndex.find((entry) => entry.id === articleId)?.title ?? articleId;
+  return ARTICLE_TITLE_BY_ID.get(articleId) ?? articleId;
 }
 
 function articleIds(sectionId: string): string[] {
-  return (
-    referenceSections.find((section) => section.id === sectionId)?.items ?? []
-  );
+  return REFERENCE_ITEMS_BY_SECTION.get(sectionId) ?? [];
 }
 
 const ancestryByArticle = new Map(
@@ -291,17 +296,21 @@ const ENTRY_BUILDERS: Partial<
   terrain: () => directorEntries('terrain'),
 };
 
-const ENTRIES = new Map<CatalogSectionId, CatalogBrowserEntry[]>(
-  CATALOG_SECTIONS.map((section) => [
-    section.id,
-    (ENTRY_BUILDERS[section.id]?.() ?? []).map(entry => ({ ...entry, search: [entry.originalName, entry.search].filter(Boolean).join(" ") })),
-  ]),
-);
+const ENTRIES = new Map<CatalogSectionId, CatalogBrowserEntry[]>();
 
 export function catalogSectionEntries(
   section: CatalogSectionId,
 ): readonly CatalogBrowserEntry[] {
-  return ENTRIES.get(section) ?? [];
+  let cached = ENTRIES.get(section);
+  if (cached) return cached;
+  const builder = ENTRY_BUILDERS[section];
+  if (!builder) return [];
+  cached = builder().map((entry) => ({
+    ...entry,
+    search: [entry.originalName, entry.search].filter(Boolean).join(" "),
+  }));
+  ENTRIES.set(section, cached);
+  return cached;
 }
 
 export function catalogSectionCount(section: CatalogSectionId): number {

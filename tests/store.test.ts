@@ -3,6 +3,7 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { createStore } from "../server/store.mjs";
+import { openDatabase } from "../server/sqlite-db.mjs";
 
 /** server/store.mjs — нетипизированный JS, повторяем его контракт локально. */
 interface CharacterSummaryLike {
@@ -49,15 +50,15 @@ function sampleDoc(name: string) {
 }
 
 describe("createStore", () => {
-  it("save возвращает документ с id и updatedAt, файл лежит на месте без tmp-остатков", async () => {
+  it("save возвращает документ с id и updatedAt, база лежит на месте без tmp-остатков", async () => {
     const saved = await store.save("hero-1", sampleDoc("Первый"));
 
     expect(saved.id).toBe("hero-1");
     expect(saved.name).toBe("Первый");
     expect(saved.updatedAt).toMatch(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}/);
 
-    const files = await fs.readdir(store.charactersDir);
-    expect(files).toContain("hero-1.json");
+    const files = await fs.readdir(dataDir);
+    expect(files).toContain("draw-steel.sqlite");
     expect(files.filter((f) => f.endsWith(".tmp"))).toEqual([]);
   });
 
@@ -116,11 +117,15 @@ describe("createStore", () => {
     await expect(store.get("huge-hero")).rejects.toMatchObject({ status: 404 });
   });
 
-  it("повреждённый JSON не ломает list", async () => {
-    await fs.writeFile(path.join(store.charactersDir, "broken.json"), "{не json", "utf8");
+  it("повреждённый JSON в документе не ломает list", async () => {
+    const db = openDatabase(dataDir);
+    db.prepare(
+      "INSERT OR REPLACE INTO characters (id, name, class_name, ancestry, level, updated_at, avatar_url, document) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+    ).run("broken", "Битый", "", "", 1, "2020-01-01T00:00:00Z", null, "{не json");
     const list = await store.list();
     expect(list.some((c) => c.id === "hero-1")).toBe(true);
-    expect(list.some((c) => c.id === "broken")).toBe(false);
+    await expect(store.get("broken")).rejects.toMatchObject({ status: 500 });
+    await store.remove("broken");
   });
 
   it("remove удаляет файл, повторное удаление не падает", async () => {
@@ -128,13 +133,13 @@ describe("createStore", () => {
     await expect(fs.access(path.join(store.charactersDir, "hero-2.json"))).rejects.toThrow();
     await expect(store.remove("hero-2")).resolves.toBeUndefined();
   });
-  it("concurrent writes are ordered and never share temporary files", async () => {
+  it("concurrent writes are ordered and never leave temporary files", async () => {
     const saves = Array.from({ length: 30 }, (_, index) =>
       store.save("concurrent", { name: `Revision ${index}`, payload: "x".repeat(10000) }),
     );
     await Promise.all(saves);
     expect((await store.get("concurrent")).name).toBe("Revision 29");
-    expect((await fs.readdir(store.charactersDir)).filter((name) => name.endsWith(".tmp"))).toEqual([]);
+    expect((await fs.readdir(dataDir)).filter((name) => name.endsWith(".tmp"))).toEqual([]);
   });
 
   it("CAS serializes across store instances and rejects a stale inventory replacement", async () => {
@@ -149,14 +154,17 @@ describe("createStore", () => {
     expect(traded.updatedAt > first.updatedAt).toBe(true);
   });
 
-  it("failed CAS and reads leave existing JSON bytes untouched", async () => {
-    const bytes = '{"id":"legacy-cas", "name":"Старый герой", "updatedAt":"2020-01-01T00:00:00Z", "custom":[1,2]}\n';
-    const file = path.join(store.charactersDir,"legacy-cas.json");
-    await fs.writeFile(file,bytes);
+  it("failed CAS and reads leave existing document bytes untouched", async () => {
+    const bytes = '{"id":"legacy-cas", "name":"Старый герой", "updatedAt":"2020-01-01T00:00:00Z", "custom":[1,2]}';
+    const db = openDatabase(dataDir);
+    db.prepare(
+      "INSERT OR REPLACE INTO characters (id, name, class_name, ancestry, level, updated_at, avatar_url, document) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+    ).run("legacy-cas", "Старый герой", "", "", 1, "2020-01-01T00:00:00Z", null, bytes);
     await store.get("legacy-cas");
     await store.list();
-    await expect(store.save("legacy-cas",sampleDoc("Заменить"),{ expectedUpdatedAt: null })).rejects.toMatchObject({ status: 409 });
-    expect(await fs.readFile(file,"utf8")).toBe(bytes);
+    await expect(store.save("legacy-cas", sampleDoc("Заменить"), { expectedUpdatedAt: null })).rejects.toMatchObject({ status: 409 });
+    const stored = db.prepare("SELECT document FROM characters WHERE id = ?").get("legacy-cas") as { document: string };
+    expect(stored.document).toBe(bytes);
   });
 
   it("delete waits for already queued saves and does not resurrect a character", async () => {
@@ -173,22 +181,35 @@ describe("createStore", () => {
     await expect(good).resolves.toMatchObject({ name: "Recovered" });
   });
 
-  it("list skips JSON values and documents whose identity differs from their filename", async () => {
-    await fs.writeFile(path.join(store.charactersDir, "scalar.json"), "42");
-    await fs.writeFile(path.join(store.charactersDir, "mismatch.json"), JSON.stringify({ id: "hero-1" }));
-    const list = await store.list();
-    expect(list.every((doc) => typeof doc.id === "string")).toBe(true);
-    expect(list.filter((doc) => doc.id === "hero-1")).toHaveLength(1);
+  it("legacy migration skips JSON values and documents whose identity differs from their filename", async () => {
+    const migDir = await fs.mkdtemp(path.join(os.tmpdir(), "dss-store-mig-"));
+    try {
+      await fs.mkdir(path.join(migDir, "characters"), { recursive: true });
+      await fs.writeFile(path.join(migDir, "characters", "hero-1.json"), JSON.stringify({ id: "hero-1", name: "Герой", updatedAt: "2024-01-01T00:00:00Z" }));
+      await fs.writeFile(path.join(migDir, "characters", "scalar.json"), "42");
+      await fs.writeFile(path.join(migDir, "characters", "mismatch.json"), JSON.stringify({ id: "hero-1" }));
+      const migStore = createStore(migDir) as unknown as CharacterStore;
+      const list = await migStore.list();
+      expect(list.every((doc) => typeof doc.id === "string")).toBe(true);
+      expect(list.filter((doc) => doc.id === "hero-1")).toHaveLength(1);
+      expect(list).toHaveLength(1);
+    } finally {
+      await fs.rm(migDir, { recursive: true, force: true });
+    }
   });
 
   it("get rejects corrupt documents instead of returning a different hero", async () => {
-    await fs.writeFile(path.join(store.charactersDir, "scalar-get.json"), "42");
+    const db = openDatabase(dataDir);
+    db.prepare(
+      "INSERT OR REPLACE INTO characters (id, name, class_name, ancestry, level, updated_at, avatar_url, document) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+    ).run("scalar-get", "", "", "", 1, "", null, "42");
     await expect(store.get("scalar-get")).rejects.toMatchObject({ status: 500 });
-    await fs.writeFile(
-      path.join(store.charactersDir, "mismatch-get.json"),
-      JSON.stringify({ id: "hero-1", name: "Чужой" }),
-    );
+    db.prepare(
+      "INSERT OR REPLACE INTO characters (id, name, class_name, ancestry, level, updated_at, avatar_url, document) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+    ).run("mismatch-get", "Чужой", "", "", 1, "", null, JSON.stringify({ id: "hero-1", name: "Чужой" }));
     await expect(store.get("mismatch-get")).rejects.toMatchObject({ status: 500 });
+    await store.remove("scalar-get");
+    await store.remove("mismatch-get");
   });
 
   it("lists a larger team directory without dropping summaries", async () => {

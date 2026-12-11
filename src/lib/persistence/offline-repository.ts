@@ -52,6 +52,7 @@ function same(a: unknown, b: unknown): boolean {
   return countA === countB;
 }
 const uniqueId = () => globalThis.crypto.randomUUID();
+const MAX_RESOLVED_CONFLICTS = 5;
 const summary = (doc: Character): CharacterSummary => ({ id: doc.id, name: doc.name,
   className: doc.className, ancestry: doc.ancestry, level: doc.level, updatedAt: doc.updatedAt,
   ...(doc.avatar?.url ? { avatarUrl: doc.avatar.url } : {}) });
@@ -119,6 +120,52 @@ export function createOfflineRepository({
     const copy = alreadyCloned ? record : clone(record);
     memory.set(copy.id,copy);
     local(() => store.putRecovery(copy), undefined);
+  }
+  function removeRecoveryRecord(id: string) {
+    memory.delete(id);
+    for (const [charId, activeId] of active) {
+      if (activeId === id) active.delete(charId);
+    }
+    for (const [adoptKey, adoptedId] of adoptions) {
+      if (adoptedId === id) adoptions.delete(adoptKey);
+    }
+    local(() => store.removeRecovery(id), undefined);
+  }
+  function pruneResolvedRecovery(record: CharacterRecovery) {
+    const all = new Map(recoveries().map(r => [r.id, r]));
+    const toRemove: string[] = [record.id];
+    let parentRef = record.parent;
+    while (parentRef) {
+      const freshParent = !memory.has(parentRef.id) && store.readRecoveryFresh
+        ? local(() => store.readRecoveryFresh!(parentRef!.id), undefined)
+        : all.get(parentRef.id);
+      if (!freshParent || freshParent.versionId !== parentRef.versionId || freshParent.conflict) break;
+      toRemove.push(freshParent.id);
+      parentRef = freshParent.parent;
+    }
+    for (const id of toRemove) removeRecoveryRecord(id);
+  }
+  function pruneResolvedConflicts() {
+    const all = recoveries();
+    const byId = new Map(all.map(r => [r.id, r]));
+    const liveIds = new Set(pending(all).map(r => r.id));
+    const parentIds = new Set(all.filter(r => r.parent).map(r => r.parent!.id));
+    const resolvedLeaves = all
+      .filter(r => r.conflict && !liveIds.has(r.id) && !parentIds.has(r.id))
+      .sort((a, b) => a.editedAt.localeCompare(b.editedAt) || a.id.localeCompare(b.id));
+    const excess = resolvedLeaves.length - MAX_RESOLVED_CONFLICTS;
+    if (excess <= 0) return;
+    for (let index = 0; index < excess; index++) {
+      let current: CharacterRecovery | undefined = resolvedLeaves[index];
+      while (current) {
+        const parentRef: CharacterRecovery["parent"] = current.parent;
+        const nextParent: CharacterRecovery | undefined = parentRef ? byId.get(parentRef.id) : undefined;
+        removeRecoveryRecord(current.id);
+        current = nextParent && !liveIds.has(nextParent.id) && nextParent.versionId === parentRef?.versionId
+          ? nextParent
+          : undefined;
+      }
+    }
   }
   function remember(doc: Character): Character {
     const copy = clone(doc);
@@ -205,7 +252,7 @@ export function createOfflineRepository({
         const savedCopy = remember(saved); bases.set(saved.id,savedCopy); sources.delete(saved.id);
         const current = recoveries().find(r => r.id === record.id) ?? record;
         if (current.versionId === record.versionId) {
-          put({ ...current, state: "resolved" });
+          pruneResolvedRecovery(current);
         } else {
           // A later edit is durable already; rebase it only over our own ack.
           put({ ...current, base: savedCopy, expectedUpdatedAt: saved.updatedAt });
@@ -312,8 +359,9 @@ export function createOfflineRepository({
             local(() => store.removeSnapshot(record.document.id),undefined);
           }
           // Persist the chosen snapshot before clearing the pending branch.
-          // Keep the original pair downloadable even after the choice.
-          put({ ...record,state: "resolved",resolution: choice });
+          // Keep the original pair downloadable even after the choice, but strip `base`.
+          put({ ...record, base: null, state: "resolved", resolution: choice });
+          pruneResolvedConflicts();
           bases.set(record.document.id,serverCopy); sources.delete(record.document.id);
           active.delete(record.document.id);
           status = "saved"; error = ""; emit(); return server;
@@ -324,13 +372,15 @@ export function createOfflineRepository({
           });
           // Do not rewrite the conflict pair with the resolution's new timestamp.
           const savedCopy = remember(saved);
-          put({ ...record,state: "resolved",resolution: choice });
+          put({ ...record, base: null, state: "resolved", resolution: choice });
+          pruneResolvedConflicts();
           bases.set(saved.id,savedCopy); sources.delete(saved.id); active.delete(saved.id);
           status = "saved"; error = ""; emit(); return saved;
         } catch (failure) {
           if (failure instanceof CharacterConflictError) {
             // Preserve the previous pair as history before storing a newer conflict.
-            put({ ...record,id: uniqueId(),state: "resolved" });
+            put({ ...record, id: uniqueId(), base: null, state: "resolved" });
+            pruneResolvedConflicts();
             put({ ...record,conflict: { server: failure.server,detectedAt: new Date().toISOString() } });
           }
           error = failure instanceof Error ? failure.message : "Ошибка сохранения";
@@ -340,8 +390,10 @@ export function createOfflineRepository({
     },
     async deleteCharacter(id) {
       await serial(id,async () => { requireOnline(); await remote.deleteCharacter(id); });
-      for (const record of pending().filter(r => r.document.id === id)) put({ ...adopt(record),state: "resolved" });
-      snapshots.delete(id); bases.delete(id); active.delete(id);
+      for (const record of recoveries().filter(r => r.document.id === id)) {
+        removeRecoveryRecord(record.id);
+      }
+      snapshots.delete(id); bases.delete(id); active.delete(id); sources.delete(id);
       index = index.filter(doc => doc.id !== id);
       local(() => { store.removeSnapshot(id); store.putSummaries(index); },undefined);
       emit();

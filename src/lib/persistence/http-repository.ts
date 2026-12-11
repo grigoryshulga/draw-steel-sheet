@@ -1,4 +1,5 @@
 import type { Character, CharacterAvatar, CharacterSummary } from "../../types";
+import { compactCharacterForStorage, normalizeCharacter } from "../defaults";
 import { CharacterConflictError, CharacterStorageError, type CharacterRepository } from "./repository";
 
 export class StorageRequestError extends CharacterStorageError {
@@ -21,7 +22,7 @@ export function createHttpRepository({
         typeof value.updatedAt !== "string" || !Number.isFinite(Date.parse(value.updatedAt))) {
       throw new StorageRequestError("Сервер не подтвердил версию героя", 502);
     }
-    return value;
+    return normalizeCharacter(value);
   }
   async function readJson<T>(response: Response): Promise<T> {
     try {
@@ -32,7 +33,7 @@ export function createHttpRepository({
     }
   }
 
-  async function request<T>(path: string, init?: RequestInit): Promise<T> {
+  async function request<T>(path: string, init?: RequestInit, conflictLocal?: Character): Promise<T> {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), timeoutMs);
     const headers = new Headers(init?.headers);
@@ -59,10 +60,14 @@ export function createHttpRepository({
         }
         if (response.status === 409 && init?.method === "PUT" &&
             payload && typeof payload === "object" && "server" in payload) {
-          throw new CharacterConflictError(JSON.parse(String(init.body)) as Character,
-            payload.server as Character | null,
+          const rawServer = payload.server as Character | null;
+          const server = rawServer ? normalizeCharacter(rawServer) : null;
+          throw new CharacterConflictError(
+            conflictLocal ?? normalizeCharacter(JSON.parse(String(init.body)) as Character),
+            server,
             headers.get("X-Character-Expected-Updated-At") === "new" ? null :
-              headers.get("X-Character-Expected-Updated-At"));
+              headers.get("X-Character-Expected-Updated-At"),
+          );
         }
         throw new StorageRequestError(message, response.status);
       }
@@ -97,8 +102,8 @@ export function createHttpRepository({
       const saved = document(await request<Character>(path(character.id), {
         method: "PUT",
         headers: { "X-Character-Expected-Updated-At": expected ?? "new" },
-        body: JSON.stringify(character),
-      }), character.id);
+        body: JSON.stringify(compactCharacterForStorage(character)),
+      }, character), character.id);
       revisions.set(character.id, saved.updatedAt);
       return saved;
     },

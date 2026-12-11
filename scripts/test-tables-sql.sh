@@ -41,6 +41,7 @@ psql_local < "$root_dir/supabase/migrations/202611190001_main_scene.sql"
 psql_local < "$root_dir/supabase/migrations/202611190002_table_combat.sql"
 psql_local < "$root_dir/supabase/migrations/202611190003_scene_challenges.sql"
 psql_local < "$root_dir/supabase/migrations/202611230001_table_journal_companions.sql"
+psql_local < "$root_dir/supabase/migrations/202612080001_normalize_tables_and_flatten_rpcs.sql"
 psql_local < "$root_dir/tests/sql/tables-fixture.sql"
 psql_local < "$root_dir/tests/sql/table-board-fixture.sql"
 psql_local < "$root_dir/tests/sql/table-combat-fixture.sql"
@@ -104,4 +105,59 @@ select public.test_denied(format('select public.character_save(%L,%L::timestampt
 select public.test_denied('update public.characters set document=''{}''','42501');
 SQL
 fi
+# Verify normalized events, operation hashing/pruning, indexes, and delta RPC from 202612080001.
+psql_local <<'SQL'
+select public.test_assert(
+  exists(select 1 from pg_indexes where schemaname='table_backend' and indexname='table_members_user_id_idx')
+  and exists(select 1 from pg_indexes where schemaname='table_backend' and indexname='tables_owner_id_idx')
+  and exists(select 1 from pg_indexes where schemaname='table_backend' and indexname='table_templates_scene_table_id_idx')
+  and exists(select 1 from pg_indexes where schemaname='table_backend' and indexname='table_operations_created_at_idx')
+  and exists(select 1 from pg_indexes where schemaname='table_backend' and indexname='table_events_table_id_seq_idx'),
+  'expected performance indexes exist'
+);
+select public.test_assert(
+  not exists(select 1 from table_backend.operations where input is not null or input_hash is null),
+  'new operations store input_hash with null input'
+);
+select public.test_assert(
+  not exists(select 1 from table_backend.tables where events <> '[]'::jsonb),
+  'table_backend.tables.events stays empty after normalization'
+);
+select public.test_assert(
+  (select count(*) from table_backend.table_events) > 0,
+  'normalized table_events stores journal entries'
+);
+update table_backend.operations set created_at = clock_timestamp() - interval '10 days'
+  where operation_id = 'create-campaign';
+select public.test_assert(
+  table_backend.prune_old_operations(interval '7 days') = 1,
+  'prune_old_operations returns deleted row count'
+);
+select public.test_assert(
+  not exists(select 1 from table_backend.operations where operation_id = 'create-campaign')
+  and exists(select 1 from table_backend.operations),
+  'prune_old_operations deletes expired operation receipts only'
+);
+select id as delta_tid from table_backend.tables where name='Campaign' \gset
+set role authenticated;
+set request.jwt.claim.sub='00000000-0000-0000-0000-000000000001';
+select public.test_denied('select * from table_backend.table_events','42501');
+select public.test_denied('select table_backend.prune_old_operations()','42501');
+select public.table_events_since(:'delta_tid', 0, 1) as page1 \gset
+select public.test_assert(
+  jsonb_array_length(:'page1'::jsonb->'events') = 1
+  and (:'page1'::jsonb->>'hasMore')::boolean = true
+  and (:'page1'::jsonb->>'lastSeq')::bigint > 0,
+  'table_events_since paginates with cursor and hasMore'
+);
+select (:'page1'::jsonb->>'lastSeq')::bigint as cursor1 \gset
+select public.table_events_since(:'delta_tid', :cursor1, 100) as page2 \gset
+select public.test_assert(
+  jsonb_array_length(:'page2'::jsonb->'events') >= 1
+  and (:'page2'::jsonb->>'hasMore')::boolean = false,
+  'table_events_since returns remaining events after cursor'
+);
+set request.jwt.claim.sub='00000000-0000-0000-0000-000000000099';
+select public.test_denied(format('select public.table_events_since(%L, 0, 10)', :'delta_tid'), 'PT404');
+SQL
 echo 'Disposable Postgres tables assertions passed; container removed on exit.'

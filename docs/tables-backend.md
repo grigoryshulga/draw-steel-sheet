@@ -50,6 +50,7 @@ if (await handleApi(req, res)) return;
 | `table_list()` | — | `TableSummary[]` |
 | `table_read(p_table_id text)` | ID стола | `TableSnapshot` |
 | `table_command(p_table_id text, p_command jsonb)` | null для `create/join`, иначе ID; команда из контракта | `TableSnapshot \| null` |
+| `table_events_since(p_table_id text, p_after_seq bigint default 0, p_limit integer default 100)` | ID стола, курсор `seq`, лимит (1–500) | `{events: (TableEvent & {seq: number})[], lastSeq: number, hasMore: boolean}` |
 | `table_templates()` | — | `DirectorTemplate[]` текущего пользователя |
 | `table_template_save(p_template jsonb)` | заготовка с ожидаемой `version` | заготовка с `version + 1` |
 | `table_template_delete(p_id text)` | ID собственной заготовки | SQL void |
@@ -107,6 +108,15 @@ SQLSTATE `PT409` означает конфликт (HTTP 409), `PT404` — не�
 Перед выпуском клиента примените `202611230001_table_journal_companions.sql`. Команды `event-edit` и `event-delete` работают только с ручными сообщениями. Автор может изменить или удалить свою запись. Ведущий также может удалить чужое сообщение и управлять видимостью своих записей. Броски сохраняются в журнале. При правке сервер сохраняет автора и исходное время и добавляет `editedAt`.
 
 Команды `save-companion` и `delete-companion` доступны ведущему. Имя, ссылка на справочник и выносливость входят в общий снимок стола. Все четыре команды используют ревизию стола, квитанцию операции и обычный сигнал обновления.
+
+## Нормализация, индексы и плоские RPC
+
+Миграция `202612080001_normalize_tables_and_flatten_rpcs.sql` оптимизирует схему и RPC без изменения клиентского контракта `TableSnapshot`:
+
+- **Индексы:** добавлены `table_members_user_id_idx` на `table_backend.members(user_id)`, `tables_owner_id_idx` на `table_backend.tables(owner_id)`, частичный индекс `table_templates_scene_table_id_idx` на `table_backend.templates((document #>> '{scene,layout,tableId}'))`, `table_operations_created_at_idx` на `table_backend.operations(created_at)` и `table_events_table_id_seq_idx` на `table_backend.table_events(table_id, seq)`.
+- **Квитанции операций (`table_backend.operations`):** вместо хранения полного JSONB входа вычисляется и сохраняется SHA-256 хеш `input_hash` (`input` становится `NULL` для новых записей, существующие строки заполняются при миграции). Добавлена колонка `created_at` и внутренняя функция обслуживания `table_backend.prune_old_operations(p_keep interval default interval '7 days')`.
+- **Нормализованный журнал (`table_backend.table_events`):** записи журнала перенесены из массива `table_backend.tables.events` в отдельную таблицу с `(table_id, id)` и монотонным `seq bigserial` (с RLS без прямого доступа для `authenticated`/`anon`). Команды `event`, `event-edit`, `event-delete` работают с `table_events` напрямую, а `table_read` собирает `events` в прежнем формате по `seq`. Новый RPC `public.table_events_since(p_table_id, p_after_seq, p_limit)` позволяет дочитывать журнал инкрементально с проверкой членства и приватности.
+- **Плоские RPC и монотонность CAS:** пять вложенных обёрток `table_command_before_*` и `table_read_before_board` заменены едиными функциями `public.table_read(text)` и `public.table_command(text, jsonb)`. Команда выполняет одну блокировку `FOR UPDATE`, одно обновление строки `table_backend.tables` (совмещённое с инкрементом `revision` и обновлением `table_signals`), дедупликацию по `input_hash` и одно чтение `public.table_read` в конце. Записи `answer-offer` и `confirm-trade` в `public.characters` используют `greatest(clock_timestamp(), updated_at + interval '1 microsecond')` аналогично `character_save`.
 
 ## Проверка
 

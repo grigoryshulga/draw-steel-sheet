@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import pack from "../src/generated/rules/packs/chapter-09.json";
+import pack from "../src/generated/rules/articles/0924.json";
 import { stormwightEnglishForm } from "../src/views/sheet/stormwightEnglish";
 
 describe("stormwight English source", () => {

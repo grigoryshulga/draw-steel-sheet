@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { readFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { CATALOG, GLOSSARY, plainSummary } from "../src/data/library";
 import { READING_CATALOG, READING_GLOSSARY } from "../src/rules/consumer-reading";
@@ -35,19 +35,38 @@ describe("compact reading delivery", () => {
       ({ className, level, ...(grantedAbilities ? { grantedAbilities } : {}) })));
   });
 
-  it("ships each complete article with exactly its referenced entities", () => {
+  it("ships each complete article with its own entities, shared Malice, and compact unreferenced packs", () => {
     const manifest = read("manifest.json") as RuleManifest;
-    const packIds = new Set(manifest.articles.map(entry => entry.packId));
-    const packs = new Map([...packIds].map(id => [id, read(`packs/${id}.json`) as RulePack]));
-    const entities = new Map([...packs.values()].flatMap((pack) => pack.entities.map((entity) => [entity.id, entity] as const)));
+    const maliceByGroup = new Map<string, Map<string, unknown>>();
+    for (const file of readdirSync("src/generated/rules/malice").filter((name) => name.endsWith(".json"))) {
+      const pack = read(`malice/${file}`) as RulePack;
+      maliceByGroup.set(file.replace(/\.json$/, ""), new Map(pack.entities.map((entity) => [entity.id, entity])));
+    }
+    const packFiles = readdirSync("src/generated/rules/packs").filter((name) => name.endsWith(".json"));
+    const packEntities = new Map<string, Set<string>>();
+    for (const file of packFiles) {
+      const pack = read(`packs/${file}`) as RulePack;
+      packEntities.set(file.replace(/\.json$/, ""), new Set(pack.entities.map((entity) => entity.id)));
+    }
     for (const entry of manifest.articles) {
-      const single = read(`articles/${entry.id}.json`);
-      const original = packs.get(entry.packId)!.articles.find((article) => article.id === entry.id)!;
-      expect(single.articles, entry.id).toEqual([original]);
-      const refs = [...new Set([...original.blocks, ...(original.englishEdition?.blocks ?? [])].filter((block) => block.type === "entity").map((block) => block.ref))];
-      const signatures = refs.flatMap(id => entities.get(id)?.englishSignatures?.map(signature => signature.ref) ?? []);
-      const expected = [...new Set([...refs, ...signatures])];
-      expect(single.entities, entry.id).toEqual(expected.map(id => entities.get(id)));
+      const single = read(`articles/${entry.id}.json`) as RulePack;
+      expect(single.articles, entry.id).toHaveLength(1);
+      const article = single.articles[0];
+      expect(article.id, entry.id).toBe(entry.id);
+      const localIds = new Set(single.entities.map((entity) => entity.id));
+      const refs = [...new Set([...article.blocks, ...(article.englishEdition?.blocks ?? [])].filter((block) => block.type === "entity").map((block) => block.ref))];
+      const groupMalice = article.director?.groupSlug ? maliceByGroup.get(article.director.groupSlug) : undefined;
+      for (const ref of refs) {
+        const resolved = localIds.has(ref) || Boolean(groupMalice?.has(ref));
+        expect(resolved, `${entry.id} -> ${ref}`).toBe(true);
+      }
+    }
+    for (const [id, target] of Object.entries(manifest.entities) as [string, { packId: string; articleId?: string }][]) {
+      if (target.articleId) {
+        expect(existsSync(path.join("src/generated/rules/articles", `${target.articleId}.json`)), id).toBe(true);
+      } else {
+        expect(packEntities.get(target.packId)?.has(id), id).toBe(true);
+      }
     }
   });
 });

@@ -57,9 +57,13 @@ export interface PerkSlot {
   allowedTypes: PerkType[];
 }
 
+const PERK_BY_ID = new Map<string, Perk>(
+  PERK_COMPENDIUM.map((perk) => [perk.id, perk] as const),
+);
+
 export function perkById(id: string): Perk | undefined {
   const canonical = canonicalPerkId(id);
-  return PERK_COMPENDIUM.find((perk) => perk.id === canonical);
+  return PERK_BY_ID.get(canonical);
 }
 
 export function careerPerkType(career: string): PerkType | undefined {

@@ -1,14 +1,17 @@
 import { randomUUID } from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
+import {
+  migrateLegacyCharacters,
+  openDatabase,
+  setMeta,
+  withTransaction,
+} from "./sqlite-db.mjs";
 
 const ID_PATTERN = /^[A-Za-z0-9_-]{1,80}$/;
 const MAX_BYTES = 2 * 1024 * 1024;
 /** Подготовленный портрет приходит уже сжатым; запас только на служебные заголовки. */
 const MAX_AVATAR_BYTES = 512 * 1024;
-// Enough parallel reads to keep large team directories fast without exhausting
-// the descriptor pool on modest servers.
-const LIST_CONCURRENCY = 16;
 // Separate store instances in this process must participate in the same CAS queue.
 const mutations = new Map();
 
@@ -21,12 +24,19 @@ function corruptDocument() {
 }
 
 export function createStore(dataDir) {
+  const resolvedDir = path.resolve(dataDir);
   const charactersDir = path.join(dataDir, "characters");
   const avatarsDir = path.join(dataDir, "avatars");
 
+  function getDb() {
+    const db = openDatabase(resolvedDir);
+    migrateLegacyCharacters(db, resolvedDir);
+    return db;
+  }
+
   // Serialize mutations per character; unrelated characters remain independent.
   function mutate(id, operation) {
-    const key = path.resolve(charactersDir, `${id}.json`);
+    const key = `${resolvedDir}\0${id}`;
     const previous = mutations.get(key) || Promise.resolve();
     const pending = previous.catch(() => {}).then(operation);
     mutations.set(key, pending);
@@ -37,94 +47,64 @@ export function createStore(dataDir) {
     return pending;
   }
 
-  async function ensureDir() {
-    await fs.mkdir(charactersDir, { recursive: true });
-  }
-
   async function ensureAvatarsDir() {
     await fs.mkdir(avatarsDir, { recursive: true });
   }
 
-  function fileFor(id) {
+  function validateId(id) {
     if (typeof id !== "string" || !ID_PATTERN.test(id)) {
       throw Object.assign(new Error("Некорректный идентификатор персонажа"), {
         status: 400,
       });
     }
-    return path.join(charactersDir, `${id}.json`);
   }
 
   function avatarFileFor(id) {
-    if (typeof id !== "string" || !ID_PATTERN.test(id)) {
-      throw Object.assign(new Error("Некорректный идентификатор персонажа"), {
-        status: 400,
-      });
-    }
+    validateId(id);
     return path.join(avatarsDir, `${id}.webp`);
   }
 
-  async function list() {
-    await ensureDir();
-    const entries = await fs.readdir(charactersDir, { withFileTypes: true });
-    const names = entries
-      .filter((entry) => entry.isFile() && entry.name.endsWith(".json"))
-      .map((entry) => entry.name);
-    const characters = [];
-    for (let index = 0; index < names.length; index += LIST_CONCURRENCY) {
-      const batch = names.slice(index, index + LIST_CONCURRENCY);
-      const summaries = await Promise.all(batch.map((name) => readSummary(name)));
-      for (const summary of summaries) {
-        if (summary) characters.push(summary);
-      }
-    }
-    characters.sort((a, b) => String(b.updatedAt).localeCompare(String(a.updatedAt)) || a.id.localeCompare(b.id));
-    return characters;
-  }
-
-  async function readSummary(name) {
-    try {
-      const raw = await fs.readFile(path.join(charactersDir, name), "utf8");
-      const doc = JSON.parse(raw);
-      const id = name.slice(0, -5);
-      if (!isDocument(doc) || doc.id !== id || !ID_PATTERN.test(doc.id)) return null;
-      return {
-        id: doc.id,
-        name: doc.name || "Без имени",
-        className: doc.className || "",
-        ancestry: doc.ancestry || "",
-        level: doc.level ?? 1,
-        updatedAt: doc.updatedAt || "",
-        ...(doc.avatar && typeof doc.avatar.url === "string" && doc.avatar.url
-          ? { avatarUrl: doc.avatar.url }
-          : {}),
-      };
-    } catch {
-      // Повреждённый файл не должен ломать список.
-      return null;
-    }
-  }
-
-  async function get(id) {
-    await ensureDir();
-    let raw;
-    try {
-      raw = await fs.readFile(fileFor(id), "utf8");
-    } catch (error) {
-      if (error.code === "ENOENT") {
-        throw Object.assign(new Error("Персонаж не найден"), { status: 404 });
-      }
-      throw error;
-    }
+  function parseStoredDocument(id, raw) {
     let doc;
     try {
       doc = JSON.parse(raw);
     } catch {
       throw corruptDocument();
     }
-    // A document must match the file that stores it; otherwise clients could
-    // edit one hero while overwriting another.
     if (!isDocument(doc) || doc.id !== id) throw corruptDocument();
     return doc;
+  }
+
+  async function list() {
+    const db = getDb();
+    const rows = db
+      .prepare(
+        `SELECT id, name, class_name, ancestry, level, updated_at, avatar_url
+         FROM characters
+         ORDER BY updated_at DESC, id ASC`,
+      )
+      .all();
+    return rows.map((row) => ({
+      id: row.id,
+      name: row.name || "Без имени",
+      className: row.class_name || "",
+      ancestry: row.ancestry || "",
+      level: row.level ?? 1,
+      updatedAt: row.updated_at || "",
+      ...(row.avatar_url ? { avatarUrl: row.avatar_url } : {}),
+    }));
+  }
+
+  async function get(id) {
+    validateId(id);
+    const db = getDb();
+    const row = db
+      .prepare("SELECT document FROM characters WHERE id = ?")
+      .get(id);
+    if (!row) {
+      throw Object.assign(new Error("Персонаж не найден"), { status: 404 });
+    }
+    return parseStoredDocument(id, row.document);
   }
 
   function save(id, doc, options) {
@@ -132,47 +112,77 @@ export function createStore(dataDir) {
   }
 
   async function saveDocument(id, doc, options) {
-    await ensureDir();
-    if (!doc || typeof doc !== "object" || Array.isArray(doc)) {
-      throw Object.assign(new Error("Ожидается объект персонажа"), { status: 400 });
+    validateId(id);
+    if (!isDocument(doc)) {
+      throw Object.assign(new Error("Ожидается объект персонажа"), {
+        status: 400,
+      });
     }
     if (doc.id && doc.id !== id) {
       throw Object.assign(new Error("Идентификатор в документе не совпадает"), {
         status: 400,
       });
     }
-    const target = fileFor(id);
-    let previous = null;
-    try { previous = await get(id); }
-    catch (error) { if (error.status !== 404) throw error; }
-    if (options && Object.hasOwn(options, "expectedUpdatedAt") &&
-        (options.expectedUpdatedAt === null ? previous !== null : options.expectedUpdatedAt !== previous?.updatedAt)) {
-      throw Object.assign(new Error("Герой уже изменён на сервере"), {
-        status: 409, server: previous,
-      });
-    }
-    const payload = {
-      ...doc,
-      id,
-      updatedAt: new Date(Math.max(Date.now(), (Date.parse(previous?.updatedAt) || 0) + 1)).toISOString(),
-    };
-    const json = JSON.stringify(payload, null, 2);
-    if (Buffer.byteLength(json, "utf8") > MAX_BYTES) {
-      throw Object.assign(new Error("Персонаж слишком большой"), { status: 413 });
-    }
-    const temp = `${target}.${randomUUID()}.tmp`;
-    try {
-      const handle = await fs.open(temp, "wx", 0o600);
-      try { await handle.writeFile(json, "utf8"); await handle.sync(); }
-      finally { await handle.close(); }
-      await fs.rename(temp, target);
-      const directory = await fs.open(charactersDir, "r");
-      try { await directory.sync(); } finally { await directory.close(); }
-    } finally {
-      // Never let cleanup errors mask the original write failure.
-      await fs.rm(temp, { force: true }).catch(() => {});
-    }
-    return payload;
+    const db = getDb();
+    return withTransaction(db, () => {
+      const existing = db
+        .prepare("SELECT document FROM characters WHERE id = ?")
+        .get(id);
+      const previous = existing ? parseStoredDocument(id, existing.document) : null;
+      if (
+        options &&
+        Object.hasOwn(options, "expectedUpdatedAt") &&
+        (options.expectedUpdatedAt === null
+          ? previous !== null
+          : options.expectedUpdatedAt !== previous?.updatedAt)
+      ) {
+        throw Object.assign(new Error("Герой уже изменён на сервере"), {
+          status: 409,
+          server: previous,
+        });
+      }
+      const payload = {
+        ...doc,
+        id,
+        updatedAt: new Date(
+          Math.max(Date.now(), (Date.parse(previous?.updatedAt) || 0) + 1),
+        ).toISOString(),
+      };
+      const json = JSON.stringify(payload);
+      if (Buffer.byteLength(json, "utf8") > MAX_BYTES) {
+        throw Object.assign(new Error("Персонаж слишком большой"), {
+          status: 413,
+        });
+      }
+      const name = typeof payload.name === "string" ? payload.name : "";
+      const className = typeof payload.className === "string" ? payload.className : "";
+      const ancestry = typeof payload.ancestry === "string" ? payload.ancestry : "";
+      const level =
+        typeof payload.level === "number" && Number.isFinite(payload.level)
+          ? payload.level
+          : 1;
+      const avatarUrl =
+        payload.avatar &&
+        typeof payload.avatar.url === "string" &&
+        payload.avatar.url
+          ? payload.avatar.url
+          : null;
+
+      db.prepare(
+        `INSERT INTO characters (id, name, class_name, ancestry, level, updated_at, avatar_url, document)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(id) DO UPDATE SET
+           name = excluded.name,
+           class_name = excluded.class_name,
+           ancestry = excluded.ancestry,
+           level = excluded.level,
+           updated_at = excluded.updated_at,
+           avatar_url = excluded.avatar_url,
+           document = excluded.document`,
+      ).run(id, name, className, ancestry, level, payload.updatedAt, avatarUrl, json);
+      setMeta(db, "characters_migrated", "1");
+      return payload;
+    });
   }
 
   function remove(id) {
@@ -180,12 +190,12 @@ export function createStore(dataDir) {
   }
 
   async function removeDocument(id) {
-    await ensureDir();
-    try {
-      await fs.unlink(fileFor(id));
-    } catch (error) {
-      if (error.code !== "ENOENT") throw error;
-    }
+    validateId(id);
+    const db = getDb();
+    withTransaction(db, () => {
+      db.prepare("DELETE FROM characters WHERE id = ?").run(id);
+      setMeta(db, "characters_migrated", "1");
+    });
     // Портрет не должен переживать героя.
     await fs.rm(avatarFileFor(id), { force: true }).catch(() => {});
   }

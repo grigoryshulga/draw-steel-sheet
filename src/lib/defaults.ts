@@ -525,6 +525,9 @@ export function normalizeCharacter(input: Partial<Character>): Character {
       ? {
           automation: {
             ...automationWithoutSelections,
+            ancestryTraits: Array.isArray(rawAutomation.ancestryTraits)
+              ? [...rawAutomation.ancestryTraits]
+              : [],
             ...(normalizedKitBonusSelections
               ? { kitBonusSelections: normalizedKitBonusSelections }
               : {}),
@@ -544,6 +547,82 @@ export function normalizeCharacter(input: Partial<Character>): Character {
         }
       : {}),
   } as Character;
+}
+
+const COMPACT_STRIPPED_ABILITY_KEYS = new Set<string>([
+  "originalDescription",
+  "originalId",
+  "originalName",
+  "originalCoverage",
+  "legacyId",
+  "className",
+  "level",
+  "sourceKind",
+]);
+
+function compactAbilityForStorage(ability: Ability): Ability {
+  const source = ability as unknown as Record<string, unknown>;
+  const compacted: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(source)) {
+    if (COMPACT_STRIPPED_ABILITY_KEYS.has(key)) continue;
+    compacted[key] = value;
+  }
+  return compacted as unknown as Ability;
+}
+
+/**
+ * Готовит документ героя к компактному сохранению без мутации объекта в памяти:
+ * убирает дублируемые из каталога поля способностей, пустые состояния по умолчанию
+ * и избыточные названия черт происхождения при наличии канонических `ancestryTraitIds`.
+ * Результат полностью совместим с `normalizeCharacter()` и RPC `character_save`.
+ */
+export function compactCharacterForStorage(
+  character: Character,
+): Partial<Character> &
+  Pick<
+    Character,
+    | "schemaVersion"
+    | "id"
+    | "name"
+    | "className"
+    | "ancestry"
+    | "level"
+    | "createdAt"
+    | "updatedAt"
+  > {
+  const compactConditions: Character["conditions"] = {};
+  if (character.conditions && typeof character.conditions === "object") {
+    for (const [key, state] of Object.entries(character.conditions)) {
+      if (!state || typeof state !== "object") continue;
+      if (!state.active && state.ends === "save") continue;
+      compactConditions[key] = { active: state.active, ends: state.ends };
+    }
+  }
+
+  let compactAutomation: Record<string, unknown> | undefined;
+  if (character.automation) {
+    const hasCanonicalTraitIds =
+      Array.isArray(character.automation.ancestryTraitIds) &&
+      character.automation.ancestryTraitIds.length > 0;
+    if (hasCanonicalTraitIds) {
+      const { ancestryTraits: _redundant, ...rest } = character.automation;
+      compactAutomation = { ...rest };
+    } else {
+      compactAutomation = { ...character.automation };
+    }
+  }
+
+  return {
+    ...character,
+    schemaVersion: 1,
+    conditions: compactConditions,
+    abilities: Array.isArray(character.abilities)
+      ? character.abilities.map(compactAbilityForStorage)
+      : [],
+    ...(compactAutomation
+      ? { automation: compactAutomation as Character["automation"] }
+      : {}),
+  };
 }
 
 export function clampLevel(level: number): number {

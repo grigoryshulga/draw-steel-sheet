@@ -1,5 +1,5 @@
 import { bookIndex, codexArticleHref } from "../src/rules/codex-navigation";
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
@@ -20,7 +20,25 @@ const lexicon = read('content/monsters/glossary.json');
 const articles = walkJson('content/rules/articles').map(read);
 const entities = new Map(walkJson('content/rules/entities').map(read).map((entity: any) => [entity.id, entity]));
 const articleById = new Map(articles.map((article: any) => [article.id, article]));
-const delivery = (id: string) => read(path.join('src/generated/rules/articles', `${id}.json`));
+const maliceCache = new Map<string, any[]>();
+const maliceEntitiesFor = (groupSlug: string) => {
+  if (!maliceCache.has(groupSlug)) {
+    const file = path.join('src/generated/rules/malice', `${groupSlug}.json`);
+    maliceCache.set(groupSlug, existsSync(file) ? read(file).entities : []);
+  }
+  return maliceCache.get(groupSlug)!;
+};
+const delivery = (id: string) => {
+  const pack = read(path.join('src/generated/rules/articles', `${id}.json`));
+  const article = pack.articles[0];
+  if (article?.director?.section === 'monsters' && article.director.recordType === 'statblock') {
+    const refs = new Set(article.blocks.filter((b: any) => b.type === 'entity').map((b: any) => b.ref));
+    const have = new Set(pack.entities.map((e: any) => e.id));
+    const shared = maliceEntitiesFor(article.director.groupSlug).filter((e: any) => refs.has(e.id) && !have.has(e.id));
+    if (shared.length) return { ...pack, entities: [...pack.entities, ...shared] };
+  }
+  return pack;
+};
 
 describe('Monsters book delivery', () => {
   it('shows creature tabs with one stat header and no repeated group Malice introduction', () => {
@@ -129,7 +147,16 @@ describe('Monsters book delivery', () => {
       expect(text, entry.id).not.toContain('scc.v1:');
       for (const match of text.matchAll(/\]\(#\/codex\/([^)/]+)(?:\/[^)]*)?\)/g)) expect(ids.has(match[1]), match[1]).toBe(true);
       for (const match of text.matchAll(/#\/catalog\/glossary#term-([^)]*)/g)) expect(glossaryIds.has(decodeURIComponent(match[1])), match[1]).toBe(true);
-      const expected = `${article.title} ${article.group} ${article.originalName ?? ''} ${text}`.replace(/\s+/g, ' ').trim();
+      // Appended group Malice blocks are indexed once on their own featureblock article, not duplicated per monster.
+      const ownText = article.blocks.map((block: any) => {
+        if (block.type === 'markdown') return block.text;
+        const entity: any = byId.get(block.ref);
+        if (article.director?.section === 'monsters' && article.director.recordType === 'statblock' && entity.kind === 'monster-feature' && entity.source?.articleId !== article.id && entity.id.includes('malice')) {
+          return '';
+        }
+        return entity.markdown;
+      }).join('');
+      const expected = `${article.title} ${article.group} ${article.originalName ?? ''} ${ownText}`.replace(/\s+/g, ' ').trim();
       expect(search.articles.find((d: any) => d.id === entry.id)?.text, entry.id).toBe(expected);
       for (const related of article.related ?? []) expect(ids.has(related.id)).toBe(true);
     }

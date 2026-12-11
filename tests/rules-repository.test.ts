@@ -467,4 +467,115 @@ describe("single-article delivery", () => {
     await expect(repo.loadRuleArticle("unknown")).rejects.toMatchObject({ code: "unknown-article" });
     expect(loadArticlePack).toHaveBeenCalledTimes(2);
   });
+
+  it("loads shared Malice packs in parallel and caches them across monster statblocks", async () => {
+    const maliceEntity = entity("monster.goblin.goblin-malice", "monster-feature");
+    const goblinA: RuleArticle = {
+      ...article("goblin-a", "monsters-goblin", "23. Монстры", "Гоблины", [
+        { type: "entity", ref: "monster.goblin.goblin-malice" },
+      ]),
+      director: {
+        section: "monsters",
+        groupSlug: "goblin",
+        recordType: "statblock",
+        sourcePath: "goblin/a.md",
+        sourceRevision: "rev",
+      },
+    };
+    const goblinB: RuleArticle = {
+      ...article("goblin-b", "monsters-goblin", "23. Монстры", "Гоблины", [
+        { type: "entity", ref: "monster.goblin.goblin-malice" },
+      ]),
+      director: {
+        section: "monsters",
+        groupSlug: "goblin",
+        recordType: "statblock",
+        sourcePath: "goblin/b.md",
+        sourceRevision: "rev",
+      },
+    };
+    const monsterManifest: RuleManifest = {
+      schemaVersion: 1,
+      articles: [
+        { ...indexEntry(goblinA, "monsters-goblin"), director: { section: "monsters", groupSlug: "goblin", recordType: "statblock", originalName: "Goblin A" } },
+        { ...indexEntry(goblinB, "monsters-goblin"), director: { section: "monsters", groupSlug: "goblin", recordType: "statblock", originalName: "Goblin B" } },
+      ],
+      entities: {
+        "monster.goblin.goblin-malice": { packId: "monsters-goblin", kind: "monster-feature" },
+      },
+      parts: [],
+      reference: [],
+      classLandings: [],
+    };
+    const loadArticlePack = vi.fn(async (id: string) => ({
+      schemaVersion: 1 as const,
+      articles: [id === "goblin-a" ? goblinA : goblinB],
+      entities: [],
+    }));
+    const loadMalicePack = vi.fn(async () => ({
+      schemaVersion: 1 as const,
+      articles: [],
+      entities: [maliceEntity],
+    }));
+    const repo = createRuleRepository({
+      manifest: monsterManifest,
+      loadPack: vi.fn(),
+      loadArticlePack,
+      loadMalicePack,
+      loadSearchIndex: async () => ({ schemaVersion: 1, articles: [{ id: "goblin-a", text: "" }, { id: "goblin-b", text: "" }] }),
+    });
+    const [first, second] = await Promise.all([
+      repo.loadRuleArticle("goblin-a"),
+      repo.loadRuleArticle("goblin-b"),
+    ]);
+    expect(first.entities["monster.goblin.goblin-malice"]).toBe(maliceEntity);
+    expect(second.entities["monster.goblin.goblin-malice"]).toBe(maliceEntity);
+    expect(loadMalicePack).toHaveBeenCalledTimes(1);
+    expect(loadMalicePack).toHaveBeenCalledWith("goblin");
+  });
+
+  it("evicts oldest cached articles when LRU limit is exceeded", async () => {
+    const loadArticlePack = vi.fn(async (id: string) => ({
+      schemaVersion: 1 as const,
+      articles: [id === "a1" ? coreArticle : id === "a2" ? secondCoreArticle : emptyCoreArticle],
+      entities: id === "a1" ? [coreEntity, expandedEntity] : [],
+    }));
+    const repo = createRuleRepository({
+      manifest,
+      loadPack: vi.fn(),
+      loadArticlePack,
+      loadSearchIndex: async () => searchIndex,
+      maxCachedArticles: 2,
+    });
+    await repo.loadRuleArticle("a1");
+    await repo.loadRuleArticle("a2");
+    await repo.loadRuleArticle("a3");
+    // a1 was evicted; loading it again calls loadArticlePack
+    await repo.loadRuleArticle("a1");
+    expect(loadArticlePack).toHaveBeenCalledTimes(4);
+  });
+
+  it("caches and validates the English search index separately from Russian", async () => {
+    const enIndex: RuleSearchIndex = {
+      schemaVersion: 1,
+      articles: [
+        { id: "a1", text: "Article a1 Intro" },
+        { id: "a2", text: "Article a2 Basics" },
+        { id: "a3", text: "" },
+      ],
+    };
+    const loadSearchIndex = vi.fn(async () => searchIndex);
+    const loadEnglishSearchIndex = vi.fn(async () => enIndex);
+    const repo = createRuleRepository({
+      manifest,
+      loadPack: vi.fn(),
+      loadSearchIndex,
+      loadEnglishSearchIndex,
+    });
+    await expect(repo.loadRuleSearchIndex("ru")).resolves.toBe(searchIndex);
+    await expect(repo.loadRuleSearchIndex("en")).resolves.toBe(enIndex);
+    await expect(repo.loadRuleSearchIndex("en")).resolves.toBe(enIndex);
+    expect(loadSearchIndex).toHaveBeenCalledTimes(1);
+    expect(loadEnglishSearchIndex).toHaveBeenCalledTimes(1);
+  });
 });

@@ -19,7 +19,20 @@ const output = (name, data) => {
 const manifest = read("src/generated/rules/manifest.json");
 const abilityIds = consumer("abilities").abilities.filter(ability => ability.originalDescription).map(ability => ability.id);
 const cards = new Map();
-for (const packId of new Set(abilityIds.map(id => manifest.entities[id].packId))) {
+const articleSources = new Set();
+const packSources = new Set();
+for (const id of abilityIds) {
+  const target = manifest.entities[id];
+  if (target.articleId) articleSources.add(target.articleId);
+  else packSources.add(target.packId);
+}
+for (const articleId of articleSources) {
+  const pack = read(`src/generated/rules/articles/${articleId}.json`);
+  for (const entity of pack.entities) {
+    if (entity.printedAbility) cards.set(entity.id, entity.printedAbility);
+  }
+}
+for (const packId of packSources) {
   const pack = read(`src/generated/rules/packs/${packId}.json`);
   for (const entity of pack.entities) {
     if (entity.printedAbility) cards.set(entity.id, entity.printedAbility);

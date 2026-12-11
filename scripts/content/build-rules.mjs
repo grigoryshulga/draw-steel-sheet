@@ -25,7 +25,7 @@ import {
 } from "./lib/common.mjs";
 import { compileCreatureTree } from "./lib/printed-creature.mjs";
 import { decorateRulesPack } from "./lib/originals.mjs";
-import { prepareDirectorContent, directorIndexMetadata } from "./lib/director-content.mjs";
+import { prepareDirectorContent, directorIndexMetadata, isAppendedMaliceRef } from "./lib/director-content.mjs";
 
 const REPO_ROOT = path.resolve(
   path.dirname(fileURLToPath(import.meta.url)),
@@ -106,19 +106,20 @@ function validateEntity(entity, file) {
   }
 }
 
-// Keep rich bilingual trees compact on disk and in the article download.
+// Keep generated delivery payloads compact on disk and over the network.
 function deliveryPackText(pack) {
-  if (!pack.entities.some(entity => entity.printedCreature)) return jsonText(pack);
   return JSON.stringify(pack) + "\n";
 }
 
-function renderArticle(article, entities) {
+function renderArticle(article, entities, { excludeAppendedMalice = false } = {}) {
   return article.blocks
-    .map((block) =>
-      block.type === "markdown"
-        ? block.text
-        : entities.get(block.ref)?.markdown ?? "",
-    )
+    .map((block) => {
+      if (block.type === "markdown") return block.text;
+      const entity = entities.get(block.ref);
+      if (!entity) return "";
+      if (excludeAppendedMalice && isAppendedMaliceRef(article, entity)) return "";
+      return entity.markdown;
+    })
     .join("");
 }
 
@@ -505,7 +506,7 @@ export function buildRules({
 
   for (const article of [...articles].sort((a, b) => compareStrings(a.id, b.id))) {
     const packId = articlePack.get(article.id);
-    const rendered = renderArticle(article, entityById);
+    const rendered = renderArticle(article, entityById, { excludeAppendedMalice: true });
     const headings = manifestHeadings(rendered);
     // Текст в исходном регистре: из него строятся фрагменты выдачи. Манифест
     // содержит только навигацию, поэтому полная проза не грузится при чтении.
@@ -565,11 +566,36 @@ export function buildRules({
     }
   }
 
+  const deliveryEntities = new Map([...packs.values()].flatMap((pack) =>
+    pack.entities.map((entity) => [entity.id, entity])));
+  const articleEntitiesByArticleId = new Map();
+  const deliveredInOwnArticle = new Set();
+
+  for (const pack of packs.values()) {
+    for (const article of pack.articles) {
+      const refs = new Set([...article.blocks, ...(article.englishEdition?.blocks ?? [])].filter((block) => block.type === "entity").map((block) => block.ref));
+      for (const ref of refs) {
+        for (const signature of deliveryEntities.get(ref)?.englishSignatures ?? []) refs.add(signature.ref);
+      }
+      const articleEntities = [...refs]
+        .map((id) => deliveryEntities.get(id))
+        .filter((entity) => !isAppendedMaliceRef(article, entity));
+      if (articleEntities.some((entity) => !entity)) throw new Error(`Missing article entity: ${article.id}`);
+      articleEntitiesByArticleId.set(article.id, articleEntities);
+      for (const entity of articleEntities) {
+        if (entity.source.articleId === article.id) deliveredInOwnArticle.add(entity.id);
+      }
+    }
+  }
+
   const manifestEntityMap = {};
   for (const entity of [...entities].sort((a, b) => compareStrings(a.id, b.id))) {
     manifestEntityMap[entity.id] = {
       packId: articlePack.get(entity.source.articleId),
       kind: entity.kind,
+      ...(deliveredInOwnArticle.has(entity.id)
+        ? { articleId: entity.source.articleId }
+        : {}),
     };
   }
 
@@ -600,13 +626,16 @@ export function buildRules({
   // Heading anchors are deterministic; avoid shipping both title and its long
   // Cyrillic slug in the initial navigation bundle. Keep the full manifest for
   // tooling and validate runtime reconstruction against it.
-  expected.set(path.join(outDir, "navigation.json"), jsonText({
+  expected.set(path.join(outDir, "navigation.json"), JSON.stringify({
     ...manifest,
+    entities: {},
     articles: manifest.articles.map(entry => ({
       ...entry, headings: entry.headings.map(({ title, level }) => ({ title, level })),
     })),
-  }));
-  expected.set(path.join(outDir, "search.json"), jsonText(searchIndex));
+  }) + "\n");
+  // Entity → article/pack map is only needed on demand (loadRuleEntity / cross-pack refs).
+  expected.set(path.join(outDir, "entity-index.json"), JSON.stringify(manifestEntityMap) + "\n");
+  expected.set(path.join(outDir, "search.json"), JSON.stringify(searchIndex) + "\n");
   // Separate lazy lookup keeps English titles out of the initial navigation bundle.
   const englishTitles = Object.fromEntries([...packs.values()]
     .flatMap((pack) => pack.articles)
@@ -624,8 +653,12 @@ export function buildRules({
       if (article.englishEdition) passages.add(block.text);
       else if (block.originalText) passages.add(block.originalText);
     }
-    for (const rule of [article, ...blocks.flatMap(block =>
-      block.type === "entity" ? [entityById.get(block.ref)] : [])]) {
+    for (const rule of [article, ...blocks.flatMap(block => {
+      if (block.type !== "entity") return [];
+      const entity = entityById.get(block.ref);
+      if (isAppendedMaliceRef(article, entity)) return [];
+      return [entity];
+    })]) {
       if (rule?.englishEdition?.name) passages.add(rule.englishEdition.name);
       if (rule?.englishEdition?.text) passages.add(rule.englishEdition.text);
       if (rule?.originalName) passages.add(rule.originalName);
@@ -633,29 +666,87 @@ export function buildRules({
     }
     return { id: article.id, text: [...passages].join(" ").replace(/\s+/g, " ").trim() };
   });
-  expected.set(path.join(outDir, "search-en.json"), jsonText({ schemaVersion: 1, articles: englishSearch }));
+  expected.set(path.join(outDir, "search-en.json"), JSON.stringify({ schemaVersion: 1, articles: englishSearch }) + "\n");
 
+  // Only emit packs for entities that are not delivered in any article shard
+  // (e.g. class aggregates and unreferenced entities). All article-backed
+  // entities are loaded from their article shard directly.
+  const emittedPackIds = [];
   for (const [packId, pack] of [...packs.entries()].sort((a, b) =>
     compareStrings(a[0], b[0]),
   )) {
-    expected.set(path.join(outDir, "packs", `${packId}.json`), deliveryPackText(pack));
+    const standaloneEntities = pack.entities.filter(
+      (entity) => !deliveredInOwnArticle.has(entity.id),
+    );
+    if (standaloneEntities.length === 0) continue;
+    emittedPackIds.push(packId);
+    expected.set(
+      path.join(outDir, "packs", `${packId}.json`),
+      deliveryPackText({
+        schemaVersion: 1,
+        articles: [],
+        entities: standaloneEntities,
+      }),
+    );
+  }
+
+  // Emit shared group Malice entities once per groupSlug instead of inlining
+  // them into every monster statblock article.
+  const maliceByGroup = new Map();
+  for (const entity of deliveryEntities.values()) {
+    if (
+      entity.kind !== "monster-feature"
+      || !entity.director?.groupSlug
+      || !entity.id.includes("malice")
+    ) {
+      continue;
+    }
+    const list = maliceByGroup.get(entity.director.groupSlug) ?? [];
+    list.push(entity);
+    maliceByGroup.set(entity.director.groupSlug, list);
+  }
+  for (const [groupSlug, groupEntities] of [...maliceByGroup.entries()].sort((a, b) =>
+    compareStrings(a[0], b[0]),
+  )) {
+    expected.set(
+      path.join(outDir, "malice", `${groupSlug}.json`),
+      deliveryPackText({
+        schemaVersion: 1,
+        articles: [],
+        entities: [...groupEntities].sort((a, b) => compareStrings(a.id, b.id)),
+      }),
+    );
   }
 
   // A reader needs one article and its referenced entities, not an entire chapter.
   // Reuse decorated pack records so original text and identifiers remain identical.
-  const deliveryEntities = new Map([...packs.values()].flatMap((pack) =>
-    pack.entities.map((entity) => [entity.id, entity])));
   for (const pack of packs.values()) {
     for (const article of pack.articles) {
-      const refs = new Set([...article.blocks, ...(article.englishEdition?.blocks ?? [])].filter((block) => block.type === "entity").map((block) => block.ref));
-      for (const ref of refs) {
-        for (const signature of deliveryEntities.get(ref)?.englishSignatures ?? []) refs.add(signature.ref);
+      const articleEntities = articleEntitiesByArticleId.get(article.id) ?? [];
+      // Avoid duplicating originalDescription on the article wrapper when a
+      // compiled creature entity in the same payload already carries it verbatim.
+      const articleOrig = article.originalDescription?.trim();
+      const duplicateCreatureOriginal = Boolean(
+        articleOrig
+        && articleEntities.some(
+          (entity) =>
+            entity.printedCreature
+            && entity.originalDescription?.trim() === articleOrig,
+        ),
+      );
+      let deliveryArticle = article;
+      if (duplicateCreatureOriginal) {
+        const { originalDescription: _dup, ...rest } = article;
+        deliveryArticle = rest;
       }
-      const entities = [...refs].map((id) => deliveryEntities.get(id));
-      if (entities.some((entity) => !entity)) throw new Error(`Missing article entity: ${article.id}`);
-      expected.set(path.join(outDir, "articles", `${article.id}.json`), deliveryPackText({
-        schemaVersion: 1, articles: [article], entities,
-      }));
+      expected.set(
+        path.join(outDir, "articles", `${article.id}.json`),
+        deliveryPackText({
+          schemaVersion: 1,
+          articles: [deliveryArticle],
+          entities: articleEntities,
+        }),
+      );
     }
   }
 
@@ -685,20 +776,20 @@ export function buildRules({
     }
     differences.sort(compareStrings);
   } else {
-    for (const [file, text] of expected) {
-      const directory = path.dirname(file);
-      if (file.includes(`${path.sep}packs${path.sep}`) || file.includes(`${path.sep}articles${path.sep}`)) {
-        try {
-          for (const entry of readdirSync(directory)) {
-            const full = path.join(directory, entry);
-            if (entry.endsWith(".json") && !expected.has(full)) {
-              rmSync(full, { force: true });
-            }
+    for (const sub of ["packs", "articles", "malice"]) {
+      const directory = path.join(outDir, sub);
+      try {
+        for (const entry of readdirSync(directory)) {
+          const full = path.join(directory, entry);
+          if (entry.endsWith(".json") && !expected.has(full)) {
+            rmSync(full, { force: true });
           }
-        } catch {
-          /* каталога ещё нет — writeJson создаст его */
         }
+      } catch {
+        /* каталога ещё нет — writeJsonText создаст его */
       }
+    }
+    for (const [file, text] of expected) {
       writeJsonText(file, text);
     }
   }
@@ -706,7 +797,7 @@ export function buildRules({
   const stats = {
     articles: articles.length,
     entities: entities.length,
-    packs: packs.size,
+    packs: emittedPackIds.length,
     classes: reading.classLandings.length,
     unreferenced,
     bytes: [...expected.values()].reduce(
