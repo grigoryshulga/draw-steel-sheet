@@ -635,8 +635,9 @@ describe("service worker caching strategy (public/offline-worker.js)", () => {
     const sw = loadWorker();
     sw.storeMap.set("draw-steel-app-v1", new Map());
     sw.storeMap.set("draw-steel-app-v2", new Map());
+    sw.storeMap.set("draw-steel-app-v3", new Map());
     sw.storeMap.set(
-      "draw-steel-app-v3",
+      "draw-steel-app-v4",
       new Map([
         [
           "https://sheet.example.test/assets/index-Ab12Cd34.js",
@@ -652,7 +653,8 @@ describe("service worker caching strategy (public/offline-worker.js)", () => {
     await Promise.all(activateWaits);
     expect(sw.deleteCacheSpy).toHaveBeenCalledWith("draw-steel-app-v1");
     expect(sw.deleteCacheSpy).toHaveBeenCalledWith("draw-steel-app-v2");
-    expect(sw.deleteCacheSpy).not.toHaveBeenCalledWith("draw-steel-app-v3");
+    expect(sw.deleteCacheSpy).toHaveBeenCalledWith("draw-steel-app-v3");
+    expect(sw.deleteCacheSpy).not.toHaveBeenCalledWith("draw-steel-app-v4");
     expect(sw.claimSpy).toHaveBeenCalledTimes(1);
 
     const msgWaits: Promise<unknown>[] = [];
@@ -672,53 +674,65 @@ describe("service worker caching strategy (public/offline-worker.js)", () => {
     await Promise.all(msgWaits);
     expect(sw.addSpy).toHaveBeenCalledTimes(1);
     expect(sw.addSpy).toHaveBeenCalledWith(
-      "draw-steel-app-v3",
+      "draw-steel-app-v4",
       "https://sheet.example.test/assets/chunk-Xy98Za76.js",
     );
   });
 
-  it("uses Cache-First for hashed /assets/*-[hash].* and Stale-While-Revalidate for unhashed .json/images", async () => {
+  it("uses Cache-First for hashed /assets/*-[hash].* (hit & miss) and SWR for unhashed assets without async waitUntil", async () => {
     const sw = loadWorker();
-    const hashedUrl = "https://sheet.example.test/assets/index-Ab12Cd34.js";
+    const hashedHitUrl = "https://sheet.example.test/assets/index-Ab12Cd34.js";
+    const hashedMissUrl = "https://sheet.example.test/assets/0101-BSVB8GNU.json";
     const jsonUrl = "https://sheet.example.test/data/library.json";
     sw.storeMap.set(
-      "draw-steel-app-v3",
+      "draw-steel-app-v4",
       new Map([
-        [hashedUrl, new Response("cached-hashed")],
+        [hashedHitUrl, new Response("cached-hashed")],
         [jsonUrl, new Response("stale-json")],
       ]),
     );
 
-    // 1. Hashed asset -> Cache-First (no network fetch!)
-    let hashedResponse: Promise<Response> | undefined;
-    for (const fn of sw.listeners.get("fetch") ?? []) {
-      fn({
-        request: new Request(hashedUrl, { method: "GET" }),
-        respondWith: (p: Promise<Response>) => {
-          hashedResponse = p;
-        },
-        waitUntil: () => undefined,
-      });
+    function dispatchStrictFetch(request: Request) {
+      let responsePromise: Promise<Response> | undefined;
+      const waits: Promise<unknown>[] = [];
+      let dispatching = true;
+      for (const fn of sw.listeners.get("fetch") ?? []) {
+        fn({
+          request,
+          respondWith: (p: Promise<Response>) => {
+            if (!dispatching) throw new Error("InvalidStateError: async respondWith");
+            responsePromise = p;
+          },
+          waitUntil: (p: Promise<unknown>) => {
+            if (!dispatching) throw new Error("InvalidStateError: async waitUntil");
+            waits.push(p);
+          },
+        });
+      }
+      dispatching = false;
+      return { responsePromise, waits };
     }
-    expect(await (await hashedResponse)!.text()).toBe("cached-hashed");
+
+    // 1. Hashed asset cache HIT -> Cache-First (no network fetch!)
+    const hit = dispatchStrictFetch(new Request(hashedHitUrl, { method: "GET" }));
+    expect(await (await hit.responsePromise)!.text()).toBe("cached-hashed");
     expect(sw.fetchSpy).not.toHaveBeenCalled();
 
-    // 2. Unhashed .json -> Stale-While-Revalidate (returns stale immediately AND refreshes cache in background)
-    let jsonResponse: Promise<Response> | undefined;
-    const bgWaits: Promise<unknown>[] = [];
-    for (const fn of sw.listeners.get("fetch") ?? []) {
-      fn({
-        request: new Request(jsonUrl, { method: "GET" }),
-        respondWith: (p: Promise<Response>) => {
-          jsonResponse = p;
-        },
-        waitUntil: (p: Promise<unknown>) => bgWaits.push(p),
-      });
-    }
-    expect(await (await jsonResponse)!.text()).toBe("stale-json");
-    await Promise.all(bgWaits);
+    // 2. Hashed asset cache MISS -> fetches from network, caches it, and never calls waitUntil asynchronously
+    const miss = dispatchStrictFetch(new Request(hashedMissUrl, { method: "GET" }));
+    expect(await (await miss.responsePromise)!.text()).toBe(`network:${hashedMissUrl}`);
+    await Promise.all(miss.waits);
     expect(sw.fetchSpy).toHaveBeenCalledTimes(1);
-    const updatedCached = sw.storeMap.get("draw-steel-app-v3")!.get(jsonUrl)!;
+    expect(
+      await sw.storeMap.get("draw-steel-app-v4")!.get(hashedMissUrl)!.text(),
+    ).toBe(`network:${hashedMissUrl}`);
+
+    // 3. Unhashed .json -> Stale-While-Revalidate (returns stale immediately AND refreshes cache in background)
+    const swr = dispatchStrictFetch(new Request(jsonUrl, { method: "GET" }));
+    expect(await (await swr.responsePromise)!.text()).toBe("stale-json");
+    await Promise.all(swr.waits);
+    expect(sw.fetchSpy).toHaveBeenCalledTimes(2);
+    const updatedCached = sw.storeMap.get("draw-steel-app-v4")!.get(jsonUrl)!;
     expect(await updatedCached.text()).toBe(`network:${jsonUrl}`);
   });
 });
